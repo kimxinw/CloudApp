@@ -30,7 +30,9 @@ SOURCES += \
     delectseam.cpp \
     main.cpp \
     opencvset.cpp \
+    src/importreconstructiondialog.cpp \
     src/imagewriter.cpp \
+    src/pointcloudreconstructionservice.cpp \
     src/weld_search.cpp
 
 HEADERS += \
@@ -38,6 +40,9 @@ HEADERS += \
     opencvset.h \
     include/imageframe.h \
     include/imagewriter.h \
+    include/importreconstructiondialog.h \
+    include/pointcloudreconstructionservice.h \
+    include/reconstructionrequest.h \
     include/weld_search.h \
     include/weld_search_global.h
 

@@ -1,5 +1,7 @@
 #include "opencvset.h"
 #include "ui_opencvset.h"
+#include "importreconstructiondialog.h"
+#include "pointcloudreconstructionservice.h"
 #include <QMessageBox>
 #include <QDir>
 #include <QScrollBar>
@@ -22,6 +24,8 @@
 #include <delectseam.h>
 #include <cstring>
 #include <limits>
+#include <QApplication>
+#include <QFutureWatcher>
 
 bool camera_is_Init=false;
 bool camera_is_open=false;
@@ -95,6 +99,10 @@ OpenCVSet::OpenCVSet(QWidget *parent)
     m_frameSequences[0].store(0);
     m_frameSequences[1].store(0);
     ui->setupUi(this);
+    connect(ui->importReconstructionButton,
+            &QPushButton::clicked,
+            this,
+            &OpenCVSet::handleImportReconstruction);
     calibrator = new Cloud_selve();
     weldSearch = new Weld_search();
     wedlprocessor = new WeldSeamExtractor();
@@ -144,6 +152,10 @@ OpenCVSet::OpenCVSet(QWidget *parent)
 OpenCVSet::~OpenCVSet()
 {
     m_isDestorying = true;
+    if (m_reconstructionWatcher && m_reconstructionWatcher->isRunning()) {
+        disconnect(m_reconstructionWatcher, nullptr, this, nullptr);
+        m_reconstructionWatcher->waitForFinished();
+    }
     if (workTimer) {
         workTimer->stop();
     }
@@ -1877,11 +1889,166 @@ void OpenCVSet::on_pushButton_15_clicked()
     }
 }
 
+
+ReconstructionRequest OpenCVSet::buildCapturedReconstructionRequest() const
+{
+    const QString root = QDir::currentPath();
+
+    ReconstructionRequest request;
+    request.source = ReconstructionSource::Captured;
+    request.externalAxisStart = alxepositionstart;
+    request.outputDirectory = root;
+    request.stereoCalibrationFile = QDir(root).filePath(QStringLiteral("cam1_to_cam.yaml"));
+    request.mergeOverlapMargin = ui->lineEdit->text().toInt() / 6;
+    request.normalizeImportedImages = false;
+    request.mergeAfterReconstruction = false;
+
+    CameraReconstructionInput camera0;
+    camera0.imageDirectory = QDir(root).filePath(QStringLiteral("work"));
+    camera0.cameraCalibrationFile = QDir(root).filePath(QStringLiteral("camera_calib.yaml"));
+    camera0.laserPlaneFile = QDir(root).filePath(QStringLiteral("light_plane.yaml"));
+    camera0.motionCalibrationFile = QDir(root).filePath(QStringLiteral("motion_calib.yaml"));
+    camera0.outputBaseName = QStringLiteral("cloud0");
+    camera0.directionA = -0.0084270448906421363;
+    camera0.directionB = -0.99946858401195582;
+    camera0.directionC = 0.031488640611291849;
+    request.cameras.append(camera0);
+
+    CameraReconstructionInput camera1;
+    camera1.imageDirectory = QDir(root).filePath(QStringLiteral("work1"));
+    camera1.cameraCalibrationFile = QDir(root).filePath(QStringLiteral("camera_calib1.yaml"));
+    camera1.laserPlaneFile = QDir(root).filePath(QStringLiteral("light_plane1.yaml"));
+    camera1.motionCalibrationFile = QDir(root).filePath(QStringLiteral("motion_calib1.yaml"));
+    camera1.outputBaseName = QStringLiteral("cloud1");
+    camera1.directionA = 0.0024286257862979415;
+    camera1.directionB = -0.99752762244646898;
+    camera1.directionC = 0.070233497941401601;
+    request.cameras.append(camera1);
+    return request;
+}
+
+void OpenCVSet::startReconstruction(const ReconstructionRequest &request)
+{
+    if (m_reconstructionRunning) {
+        QMessageBox::information(this,
+                                 QStringLiteral("重建进行中"),
+                                 QStringLiteral("请等待当前重建任务完成。"));
+        return;
+    }
+
+    const ReconstructionValidationResult validation =
+        PointCloudReconstructionService::validate(request);
+    if (!validation.isValid()) {
+        QMessageBox::warning(this,
+                             QStringLiteral("无法开始重建"),
+                             validation.errors.join(QLatin1Char('\n')));
+        return;
+    }
+
+    if (!m_reconstructionWatcher) {
+        m_reconstructionWatcher = new QFutureWatcher<ReconstructionResult>(this);
+        connect(m_reconstructionWatcher,
+                &QFutureWatcher<ReconstructionResult>::finished,
+                this,
+                &OpenCVSet::handleReconstructionFinished);
+    }
+
+    setReconstructionUiBusy(true);
+    addlog(QStringLiteral("点云重建已开始，输出目录：%1").arg(request.outputDirectory));
+
+    const QFuture<ReconstructionResult> future = QtConcurrent::run([request]() {
+        return PointCloudReconstructionService::run(request);
+    });
+    m_reconstructionWatcher->setFuture(future);
+}
+
+void OpenCVSet::setReconstructionUiBusy(bool busy)
+{
+    if (busy) {
+        m_scanButtonWasEnabled = ui->pushButton_15->isEnabled();
+        m_generateButtonWasEnabled = ui->pushButton_19->isEnabled();
+        m_importButtonWasEnabled = ui->importReconstructionButton->isEnabled();
+        m_mergeButtonWasEnabled = ui->pushButton_27->isEnabled();
+    }
+
+    m_reconstructionRunning = busy;
+    ui->pushButton_15->setEnabled(busy ? false : m_scanButtonWasEnabled);
+    ui->pushButton_19->setEnabled(busy ? false
+                                      : (m_generateButtonWasEnabled
+                                         && m_imagesReadyForReconstruction));
+    ui->importReconstructionButton->setEnabled(busy ? false : m_importButtonWasEnabled);
+    ui->pushButton_27->setEnabled(busy ? false : m_mergeButtonWasEnabled);
+
+    if (busy) {
+        QApplication::setOverrideCursor(Qt::BusyCursor);
+    } else {
+        QApplication::restoreOverrideCursor();
+    }
+}
+
+void OpenCVSet::handleReconstructionFinished()
+{
+    const ReconstructionResult result = m_reconstructionWatcher->result();
+    setReconstructionUiBusy(false);
+
+    if (m_isDestorying) {
+        return;
+    }
+
+    if (!result.success) {
+        addlog(QStringLiteral("点云重建失败：%1").arg(result.errorMessage));
+        QMessageBox::critical(this, QStringLiteral("重建失败"), result.errorMessage);
+        return;
+    }
+
+    m_lastReconstructionOutputDirectory = result.outputDirectory;
+    QString message = QStringLiteral("点云重建完成。\n输出目录：%1")
+                          .arg(QDir::toNativeSeparators(result.outputDirectory));
+    if (!result.mergedCloudFile.isEmpty()) {
+        message += QStringLiteral("\n拼接点云：%1")
+                       .arg(QDir::toNativeSeparators(result.mergedCloudFile));
+    }
+    if (!result.warnings.isEmpty()) {
+        message += QStringLiteral("\n\n提示：\n") + result.warnings.join(QLatin1Char('\n'));
+    }
+
+    const QString logMessage = QString(message).replace(QLatin1Char('\n'), QStringLiteral("；"));
+    addlog(logMessage);
+    QMessageBox::information(this, QStringLiteral("完成"), message);
+}
+
+void OpenCVSet::handleImportReconstruction()
+{
+    if (m_reconstructionRunning) {
+        QMessageBox::information(this,
+                                 QStringLiteral("重建进行中"),
+                                 QStringLiteral("请等待当前重建任务完成。"));
+        return;
+    }
+
+    if (m_bGrabbing || m_acceptFrames.load(std::memory_order_acquire)) {
+        QMessageBox::warning(this,
+                             QStringLiteral("正在扫描"),
+                             QStringLiteral("请先结束当前扫描，再导入图片进行重建。"));
+        return;
+    }
+
+    ImportReconstructionDialog dialog(alxepositionstart, this);
+    if (dialog.exec() != QDialog::Accepted) {
+        return;
+    }
+
+    ReconstructionRequest request = dialog.request();
+    request.mergeOverlapMargin = ui->lineEdit->text().toInt() / 6;
+    startReconstruction(request);
+}
+
 void OpenCVSet::on_pushButton_19_clicked()
 {
     if (!m_imagesReadyForReconstruction || !m_imageWriter) {
-        QMessageBox::warning(this, "无法重建",
-                             "图像尚未全部保存，或本次扫描存在保存失败/丢帧。");
+        QMessageBox::warning(this,
+                             QStringLiteral("无法重建"),
+                             QStringLiteral("图像尚未全部保存，或本次扫描存在保存失败/丢帧。"));
         return;
     }
 
@@ -1889,62 +2056,15 @@ void OpenCVSet::on_pushButton_19_clicked()
     if (imageStats.pendingFrames != 0
         || imageStats.failedFrames != 0
         || imageStats.droppedFrames != 0) {
-        QMessageBox::warning(this, "无法重建", "图像保存状态不完整。");
+        QMessageBox::warning(this,
+                             QStringLiteral("无法重建"),
+                             QStringLiteral("图像保存状态不完整。"));
         return;
     }
 
-    if (calibrator) {
-        // 使用红色通道（默认）
-
-        double y_q=alxepositionstart-2561.22;
-        LaserScanConfig config_red;
-        config_red.column_sampling_step =1;
-        config_red.color_channel = 0;  // 红色
-        config_red.output_filename = "cloud0";
-        config_red.save_debug_images = false;
-        calibrator->generatePointCloud("./work","./camera_calib.yaml","./light_plane.yaml","./motion_calib.yaml",config_red,y_q,-0.0084270448906421363, -0.99946858401195582,
-                                       0.031488640611291849);
-        config_red.color_channel = 0;  // 绿色
-        config_red.output_filename = "cloud1";
-        config_red.debug_dir="./debug_frames1";
-        calibrator->generatePointCloud("./work1","./camera_calib1.yaml","./light_plane1.yaml","./motion_calib1.yaml",config_red,y_q,0.0024286257862979415, -0.99752762244646898,
-                                       0.070233497941401601);
-
-
-    } else {
-        QMessageBox::warning(this, "错误", "标定器未初始化");
-        return;
-    }
-    // // 检查 weldSearch 是否有效
-    // if (!weldSearch) {
-    //     QMessageBox::warning(this, "错误", "标定器未初始化");
-    //     return;
-    // }
-    // QString path = QDir::currentPath();
-    // QString cloudPath = path + "/cloud1.pcd";
-    // weldSearch->filterPointCloud(
-    //     cloudPath.toStdString(),
-    //     cloudPath.toStdString(),
-    //     "x",
-    //     -650,
-    //     300,
-    //     false
-    //     );
-    // QString cloudPath1 = path + "/cloud0.pcd";
-    // weldSearch->filterPointCloud(
-    //     cloudPath1.toStdString(),
-    //     cloudPath1.toStdString(),
-    //     "x",
-    //     -940,
-    //     550,
-    //     false
-    //     );
-    // addlog("平台过滤完成");
-    QMessageBox::information(this, "完成", "点云生成成功");
-
+    startReconstruction(buildCapturedReconstructionRequest());
 }
 
-//参数设置
 void OpenCVSet::on_pushButton_20_clicked()
 {
     if(!camera_is_open)

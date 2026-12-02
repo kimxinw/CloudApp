@@ -18,9 +18,11 @@
 #include <QMutex>
 #include <QWaitCondition>
 #include <QThread>
+#include <QFutureWatcher>
 #include <GalaxyIncludes.h>
 #include "cloud_selve.h"
 #include "imagewriter.h"
+#include "reconstructionrequest.h"
 #include "weld_search.h"
 #include "Robot_Datatype.h"
 #include "RobotSDK.h"
@@ -131,6 +133,8 @@ private slots:
     void handleImageQueueOverflow();
     void handleCapturePipelineFailure(quint64 generation, const QString &reason);
     void handleAllImagesSaved();
+    void handleImportReconstruction();
+    void handleReconstructionFinished();
     void on_pushButton_27_clicked();
 
     void on_pushButton_24_clicked();
@@ -177,6 +181,10 @@ private slots:
     void on_pushButton_7_clicked();
 
 private:
+    ReconstructionRequest buildCapturedReconstructionRequest() const;
+    void startReconstruction(const ReconstructionRequest &request);
+    void setReconstructionUiBusy(bool busy);
+
     Ui::OpenCVSet *ui;
     pcl::visualization::PCLVisualizer::Ptr viewer;
     QTcpSocket *alxeSocket;//TCP通讯
@@ -212,6 +220,14 @@ private:
     QMutex m_callbackWaitMutex;
     QWaitCondition m_callbacksFinished;
     bool m_imagesReadyForReconstruction = false;
+
+    QFutureWatcher<ReconstructionResult> *m_reconstructionWatcher = nullptr;
+    bool m_reconstructionRunning = false;
+    bool m_scanButtonWasEnabled = true;
+    bool m_generateButtonWasEnabled = true;
+    bool m_importButtonWasEnabled = true;
+    bool m_mergeButtonWasEnabled = true;
+    QString m_lastReconstructionOutputDirectory;
 
     // 性能统计
     QElapsedTimer m_captureTimer;
