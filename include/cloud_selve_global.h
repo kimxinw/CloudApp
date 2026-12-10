@@ -3,7 +3,9 @@
 
 #include <QtCore/qglobal.h>
 
-#if defined(CLOUD_SELVE_LIBRARY)
+#if defined(CLOUD_SELVE_STATIC)
+#define CLOUD_SELVE_EXPORT
+#elif defined(CLOUD_SELVE_LIBRARY)
 #define CLOUD_SELVE_EXPORT Q_DECL_EXPORT
 #else
 #define CLOUD_SELVE_EXPORT Q_DECL_IMPORT

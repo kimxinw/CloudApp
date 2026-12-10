@@ -1,6 +1,11 @@
 #include "cloud_selve.h"
+#include "laser_centerline.h"
 #include <QDir>
 #include <QDebug>
+
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
 #include <fstream>
 #include <QFileInfo>
 #include <sstream>
@@ -272,90 +277,96 @@ private:
     }
 
     std::vector<cv::Point2f> extractLaserCenterline(const cv::Mat& img, int threshold) {
-        auto t_total_start = std::chrono::high_resolution_clock::now();
+        // auto t_total_start = std::chrono::high_resolution_clock::now();
 
-        // 1. 颜色通道提取
-        auto t1 = std::chrono::high_resolution_clock::now();
-        cv::Mat gray;
-        if (img.channels() == 3) {
-            std::vector<cv::Mat> channels;
-            cv::split(img, channels);
-            if (color_channel >= 0 && color_channel <= 2) {
-                gray = channels[color_channel].clone();
-            } else {
-                gray = channels[0].clone();
-            }
-            cv::Mat enhanced;
-            cv::normalize(gray, enhanced, 0, 255, cv::NORM_MINMAX);
-            gray = enhanced;
-        } else {
-            gray = img.clone();
-        }
-        auto t2 = std::chrono::high_resolution_clock::now();
-        auto dt_channel = std::chrono::duration_cast<std::chrono::milliseconds>(t2 - t1).count();
+        // // 1. 颜色通道提取
+        // auto t1 = std::chrono::high_resolution_clock::now();
+        // cv::Mat gray;
+        // if (img.channels() == 3) {
+        //     std::vector<cv::Mat> channels;
+        //     cv::split(img, channels);
+        //     if (color_channel >= 0 && color_channel <= 2) {
+        //         gray = channels[color_channel].clone();
+        //     } else {
+        //         gray = channels[0].clone();
+        //     }
+        //     cv::Mat enhanced;
+        //     cv::normalize(gray, enhanced, 0, 255, cv::NORM_MINMAX);
+        //     gray = enhanced;
+        // } else {
+        //     gray = img.clone();
+        // }
+        // auto t2 = std::chrono::high_resolution_clock::now();
+        // auto dt_channel = std::chrono::duration_cast<std::chrono::milliseconds>(t2 - t1).count();
 
-        // 2. 高斯滤波
-        cv::Mat blurred;
-        cv::GaussianBlur(gray, blurred, cv::Size(3, 3), 0.8);
-        auto t3 = std::chrono::high_resolution_clock::now();
-        auto dt_blur = std::chrono::duration_cast<std::chrono::milliseconds>(t3 - t2).count();
+        // // 2. 高斯滤波
+        // cv::Mat blurred;
+        // cv::GaussianBlur(gray, blurred, cv::Size(3, 3), 0.8);
+        // auto t3 = std::chrono::high_resolution_clock::now();
+        // auto dt_blur = std::chrono::duration_cast<std::chrono::milliseconds>(t3 - t2).count();
 
-        // 3. ROI和阈值计算
-        int width = blurred.cols;
-        int height = blurred.rows;
-        cv::Rect roi(0, height * 0.3, width, height * 0.5);
-        if (roi.y + roi.height > height) {
-            roi.height = height - roi.y;
-        }
-        cv::Mat roi_img = blurred(roi);
-        cv::Scalar mean_val = cv::mean(roi_img);
-        int dynamic_threshold = std::max(threshold, (int)mean_val[0] + 15);
-        int min_threshold = 25;
-        auto t4 = std::chrono::high_resolution_clock::now();
-        auto dt_roi = std::chrono::duration_cast<std::chrono::milliseconds>(t4 - t3).count();
+        // // 3. ROI和阈值计算
+        // int width = blurred.cols;
+        // int height = blurred.rows;
+        // cv::Rect roi(0, height * 0.3, width, height * 0.5);
+        // if (roi.y + roi.height > height) {
+        //     roi.height = height - roi.y;
+        // }
+        // cv::Mat roi_img = blurred(roi);
+        // cv::Scalar mean_val = cv::mean(roi_img);
+        // int dynamic_threshold = std::max(threshold, (int)mean_val[0] + 15);
+        // int min_threshold = 25;
+        // auto t4 = std::chrono::high_resolution_clock::now();
+        // auto dt_roi = std::chrono::duration_cast<std::chrono::milliseconds>(t4 - t3).count();
 
-        // 4. 列扫描（主要循环）
-        std::vector<cv::Point2f> center_points;
-        for (int col = roi.x; col < roi.x + roi.width; col += column_sampling_step) {
-            float sum_intensity = 0;
-            float sum_y = 0;
-            int valid_count = 0;
-            int top_bound = -1, bottom_bound = -1;
-            float max_intensity = 0;
+        // // 4. 列扫描（主要循环）
+        // std::vector<cv::Point2f> center_points;
+        // for (int col = roi.x; col < roi.x + roi.width; col += column_sampling_step) {
+        //     float sum_intensity = 0;
+        //     float sum_y = 0;
+        //     int valid_count = 0;
+        //     int top_bound = -1, bottom_bound = -1;
+        //     float max_intensity = 0;
 
-            for (int row = roi.y; row < roi.y + roi.height; row++) {
-                if (row >= blurred.rows || col >= blurred.cols) continue;
-                int intensity = blurred.at<uchar>(row, col);
-                if (intensity > dynamic_threshold || (valid_count > 0 && intensity > min_threshold)) {
-                    sum_intensity += intensity;
-                    sum_y += row * intensity;
-                    valid_count++;
-                    if (intensity > max_intensity) max_intensity = intensity;
-                    if (top_bound == -1) top_bound = row;
-                    bottom_bound = row;
-                }
-            }
-            int line_height = bottom_bound - top_bound;
-            if (valid_count > 3 && sum_intensity > 0 && line_height > 0 && line_height < 80) {
-                float center_y = sum_y / sum_intensity;
-                if (max_intensity > dynamic_threshold * 0.5) {
-                    center_points.push_back(cv::Point2f(col, center_y));
-                }
-            }
-        }
-        auto t5 = std::chrono::high_resolution_clock::now();
-        auto dt_scan = std::chrono::duration_cast<std::chrono::milliseconds>(t5 - t4).count();
+        //     for (int row = roi.y; row < roi.y + roi.height; row++) {
+        //         if (row >= blurred.rows || col >= blurred.cols) continue;
+        //         int intensity = blurred.at<uchar>(row, col);
+        //         if (intensity > dynamic_threshold || (valid_count > 0 && intensity > min_threshold)) {
+        //             sum_intensity += intensity;
+        //             sum_y += row * intensity;
+        //             valid_count++;
+        //             if (intensity > max_intensity) max_intensity = intensity;
+        //             if (top_bound == -1) top_bound = row;
+        //             bottom_bound = row;
+        //         }
+        //     }
+        //     int line_height = bottom_bound - top_bound;
+        //     if (valid_count > 3 && sum_intensity > 0 && line_height > 0 && line_height < 80) {
+        //         float center_y = sum_y / sum_intensity;
+        //         if (max_intensity > dynamic_threshold * 0.5) {
+        //             center_points.push_back(cv::Point2f(col, center_y));
+        //         }
+        //     }
+        // }
+        // auto t5 = std::chrono::high_resolution_clock::now();
+        // auto dt_scan = std::chrono::duration_cast<std::chrono::milliseconds>(t5 - t4).count();
 
-        auto dt_total = std::chrono::duration_cast<std::chrono::milliseconds>(t5 - t_total_start).count();
+        // auto dt_total = std::chrono::duration_cast<std::chrono::milliseconds>(t5 - t_total_start).count();
 
-        // 每100帧输出一次性能统计
-        static int frame_count = 0;
-        if (++frame_count % 100 == 0) {
-            addLog(QString("性能: 通道=%1ms, 滤波=%2ms, ROI=%3ms, 扫描=%4ms, 总计=%5ms, 点数=%6")
-                       .arg(dt_channel).arg(dt_blur).arg(dt_roi).arg(dt_scan).arg(dt_total).arg(center_points.size()));
-        }
+        // // 每100帧输出一次性能统计
+        // static int frame_count = 0;
+        // if (++frame_count % 100 == 0) {
+        //     addLog(QString("性能: 通道=%1ms, 滤波=%2ms, ROI=%3ms, 扫描=%4ms, 总计=%5ms, 点数=%6")
+        //                .arg(dt_channel).arg(dt_blur).arg(dt_roi).arg(dt_scan).arg(dt_total).arg(center_points.size()));
+        // }
 
-        return center_points;
+        // return center_points;
+        return laser_centerline::extract(
+            img,
+            threshold,
+            color_channel,
+            column_sampling_step
+        );
     }
 
 

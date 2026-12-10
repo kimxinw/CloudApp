@@ -8,10 +8,10 @@ CONFIG += c++17
 CONFIG -= depend_includepath
 
 DEFINES += WELD_SEARCH_STATIC
+DEFINES += CLOUD_SELVE_STATIC
 
 INCLUDEPATH += $$PWD/include
 LIBS += -L$$PWD/lib \
-    -lcloud_selve \
     -lRobotSDK
 
 include($$PWD/qmake/GalaxySDK.pri)
@@ -30,6 +30,7 @@ SOURCES += \
     delectseam.cpp \
     main.cpp \
     opencvset.cpp \
+    src/cloud_selve.cpp \
     src/importreconstructiondialog.cpp \
     src/imagewriter.cpp \
     src/pointcloudreconstructionservice.cpp \
@@ -38,6 +39,8 @@ SOURCES += \
 HEADERS += \
     delectseam.h \
     opencvset.h \
+    include/cloud_selve.h \
+    include/cloud_selve_global.h \
     include/imageframe.h \
     include/imagewriter.h \
     include/importreconstructiondialog.h \
@@ -62,6 +65,5 @@ win32 {
         DEPLOY_DIR = $$OUT_PWD/debug
     }
 
-    QMAKE_POST_LINK += $$quote(cmd /c copy /Y "$$shell_path($$PWD/cloud_selve.dll)" "$$shell_path($$DEPLOY_DIR)") $$escape_expand(\n\t)
     QMAKE_POST_LINK += $$quote(cmd /c copy /Y "$$shell_path($$PWD/RobotSDK.dll)" "$$shell_path($$DEPLOY_DIR)") $$escape_expand(\n\t)
 }
