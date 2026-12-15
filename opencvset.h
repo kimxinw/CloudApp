@@ -184,6 +184,7 @@ private:
     ReconstructionRequest buildCapturedReconstructionRequest() const;
     void startReconstruction(const ReconstructionRequest &request);
     void setReconstructionUiBusy(bool busy);
+    void mergePointClouds(QString path1, QString path2,int i);
 
     Ui::OpenCVSet *ui;
     pcl::visualization::PCLVisualizer::Ptr viewer;
@@ -228,7 +229,7 @@ private:
     bool m_importButtonWasEnabled = true;
     bool m_mergeButtonWasEnabled = true;
     QString m_lastReconstructionOutputDirectory;
-
+    QString m_currentCloudPath;
     // 性能统计
     QElapsedTimer m_captureTimer;
     QList<qint64> m_captureTimes;                   // 记录每次采集耗时

@@ -4,6 +4,8 @@
 #include "pointcloudreconstructionservice.h"
 #include <QMessageBox>
 #include <QDir>
+#include <QFileDialog>
+#include <QFileInfo>
 #include <QScrollBar>
 #include <QtConcurrent>
 #include <functional>
@@ -721,7 +723,7 @@ void OpenCVSet::takePhoto()
 
 
        callCount++;
-       long expectedTotal = ui->lineEdit->text().toLong()*2;  // 预期拍照总数
+       long expectedTotal = ui->lineEdit->text().toLong()/(2.5);  // 预期拍照总数
 
        // 检查是否达到预期数量
        if (callCount >= expectedTotal) {
@@ -1245,7 +1247,7 @@ void OpenCVSet::PCL2Camera()
 
     static quint16 transactionId = 1;
 
-    float value = ui->lineEdit->text().toFloat()*2;
+    float value = ui->lineEdit->text().toFloat()/2.5;
     uint8_t bytes[4];
 
     // 浮点数转完全小端序字节
@@ -2100,46 +2102,78 @@ void OpenCVSet::on_pushButton_20_clicked()
 
 
 void OpenCVSet::on_pushButton_21_clicked()
-{
-    QString path = QDir::currentPath();
-    QString cloudPath = path+"/cloud.pcd";
+{   
+    // 1. 默认打开上一次选择的目录
+    QString initialDir = m_currentCloudPath.isEmpty()
+        ? QDir::currentPath()
+        : QFileInfo(m_currentCloudPath).absolutePath();
 
-    qDebug()<<cloudPath;
-    // 1. 先加载点云到临时对象
-    pcl::PointCloud<pcl::PointXYZ> cloud;
+    // 2. 弹出文件选择窗口
+    QString cloudPath = QFileDialog::getOpenFileName(
+        this,
+        "选择点云文件",
+        initialDir,
+        "PCD点云文件 (*.pcd)"
+    );
 
-    if (pcl::io::loadPCDFile(cloudPath.toStdString(), cloud) == -1)
-    {
-        QMessageBox::warning(this, "警告", "点云加载失败!");
+    // 用户取消选择
+    if (cloudPath.isEmpty()) {
         return;
     }
 
+    // 3. 加载点云
+    pcl::PointCloud<pcl::PointXYZ>::Ptr cloud(
+        new pcl::PointCloud<pcl::PointXYZ>);
 
-    if (cloud.empty())
+    if (pcl::io::loadPCDFile(
+            cloudPath.toLocal8Bit().toStdString(), *cloud) < 0)
     {
-        QMessageBox::warning(this, "警告", "点云为空!");
+        QMessageBox::warning(this, "警告",
+                             "点云加载失败！\n" + cloudPath);
         return;
     }
 
-    if (viewer->contains("cloud_display"))  // 检查是否存在指定ID的点云
-    {
-        viewer->removePointCloud("cloud_display");  // 移除旧的
-        viewer->removeAllShapes();
-        qDebug() << "已移除旧点云";
+    if (cloud->empty()) {
+        QMessageBox::warning(this, "警告", "点云为空！");
+        return;
     }
 
-    viewer->addPointCloud(cloud.makeShared(),"cloud_display");
-    viewer->setPointCloudRenderingProperties(pcl::visualization::PCL_VISUALIZER_POINT_SIZE, 1, "cloud_display");
+    // 4. 加载成功后记录当前点云路径
+    m_currentCloudPath = cloudPath;
 
-    // 7. 最后强制渲染一次，确保内容显示出来
+    // 5. 清除旧点云和焊缝标记
+    viewer->removeAllPointClouds();
+    viewer->removeAllShapes();
+
+    // 6. 显示新点云
+    viewer->addPointCloud(cloud, "cloud_display");
+
+    viewer->setPointCloudRenderingProperties(
+        pcl::visualization::PCL_VISUALIZER_POINT_SIZE,
+        1,
+        "cloud_display"
+    );
+
+    // 7. 自动调整视角
+    viewer->resetCamera();
+
+    // 8. 刷新显示
     ui->widget->renderWindow()->Render();
+
+    // 9. 输出日志
+    addlog("点云加载成功：" + cloudPath);
+    addlog(QString("点云数量：%1").arg(cloud->size()));
 }
 
 void OpenCVSet::on_pushButton_22_clicked()
 {
     double z = h-ui->h_edi->text().toDouble();
     QString path = QDir::currentPath();
-    QString cloudPath = path + "/cloud.pcd";
+
+    QString cloudPath = m_currentCloudPath.isEmpty()
+    ? path + "/cloud.pcd"
+    : m_currentCloudPath;
+
     QString saveCloudPath = path + "/cloud_fitle.pcd";
 
     // 检查 weldSearch 是否有效
@@ -2147,15 +2181,23 @@ void OpenCVSet::on_pushButton_22_clicked()
         QMessageBox::warning(this, "错误", "标定器未初始化");
         return;
     }
-    weldSearch->filterPointCloud(
-        cloudPath.toStdString(),
+    QString errorMessage;
+    bool success = weldSearch->filterPointCloud(
+        cloudPath.toLocal8Bit().toStdString(),
         saveCloudPath.toStdString(),
         "z",
         0.0,
         z,
-        false
+        false,
+        errorMessage
         );
+    if(!success) {
+        addlog("平台过滤失败：" + errorMessage);
+        return;
+    }
+
     addlog("平台过滤完成");
+    addlog(QString("过滤后的点云已保存至：%1").arg(saveCloudPath));
 }
 
 
@@ -2804,9 +2846,11 @@ void OpenCVSet::on_pushButton_26_clicked()
 
 
     //焊缝展示
-    QString cloudPath2 = path+"/cloud.pcd";
+    QString cloudPath2 = m_currentCloudPath.isEmpty()
+        ? path + "/cloud.pcd"
+        : m_currentCloudPath;
     pcl::PointCloud<pcl::PointXYZ> cloud2;
-    if (pcl::io::loadPCDFile(cloudPath2.toStdString(), cloud2) == -1)
+    if (pcl::io::loadPCDFile(cloudPath2.toLocal8Bit().toStdString(), cloud2) == -1)
     {
         QMessageBox::warning(this, "警告", "点云加载失败!");
         return;
@@ -2856,7 +2900,7 @@ void OpenCVSet::on_pushButton_26_clicked()
 }
 
 
-void mergePointClouds(QString path1, QString path2,int i)
+void OpenCVSet::mergePointClouds(QString path1, QString path2,int i)
 {
     pcl::PointCloud<pcl::PointXYZ>::Ptr cloud1(new pcl::PointCloud<pcl::PointXYZ>);
     pcl::PointCloud<pcl::PointXYZ>::Ptr cloud2(new pcl::PointCloud<pcl::PointXYZ>);
@@ -2917,10 +2961,12 @@ void mergePointClouds(QString path1, QString path2,int i)
     // 5. 保存最终结果
     QString cloudPath = QDir::currentPath() + "/cloud.pcd";
     if (pcl::io::savePCDFileBinary(cloudPath.toStdString(), *merged) == 0) {
+        m_currentCloudPath.clear();
         qDebug() << "Save successful!";
     } else {
         qDebug() << "Save failed, trying ASCII...";
         if (pcl::io::savePCDFile(cloudPath.toStdString(), *merged) == 0) {
+            m_currentCloudPath.clear();
             qDebug() << "ASCII save successful!";
         }
     }
@@ -4289,9 +4335,11 @@ label:
 
 
     //焊缝展示
-    QString cloudPath2 = path+"/cloud.pcd";
+    QString cloudPath2 = m_currentCloudPath.isEmpty()
+        ? path + "/cloud.pcd"
+        : m_currentCloudPath;
     pcl::PointCloud<pcl::PointXYZ> cloud2;
-    if (pcl::io::loadPCDFile(cloudPath2.toStdString(), cloud2) == -1)
+    if (pcl::io::loadPCDFile(cloudPath2.toLocal8Bit().toStdString(), cloud2) == -1)
     {
         QMessageBox::warning(this, "警告", "点云加载失败!");
         return;

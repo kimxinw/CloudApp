@@ -3839,13 +3839,14 @@ bool WeldSeamExtractor::generateJSON(
 
 
 
-void Weld_search::filterPointCloud(
+bool Weld_search::filterPointCloud(
     const std::string& input_path,
     const std::string& output_path,
     const std::string& axis,
     double min_limit,
     double max_limit,
-    bool negative)
+    bool negative,
+    QString& errorMessage)
 {
     qDebug() << "=== filterPointCloud 开始 ===";
 
@@ -3855,8 +3856,9 @@ void Weld_search::filterPointCloud(
         g_cloud_out.clear();
 
         if (pcl::io::loadPCDFile(input_path, g_cloud) < 0) {
+            errorMessage = "加载点云失败";
             qDebug() << "加载点云失败";
-            return;
+            return false;
         }
 
         qDebug() << "加载点数:" << g_cloud.size();
@@ -3871,21 +3873,23 @@ void Weld_search::filterPointCloud(
         qDebug() << "过滤完成，剩余点数:" << g_cloud_out.size();
 
         if (g_cloud_out.empty()) {
+            errorMessage = "过滤后点云为空";
             qDebug() << "过滤后点云为空";
-            return;
+            return false;
         }
 
         if (pcl::io::savePCDFile(output_path, g_cloud_out) < 0) {
+            errorMessage = "保存点云失败";
             qDebug() << "保存点云失败";
-            return;
+            return false;
         }
 
         qDebug() << "=== filterPointCloud 完成 ===";
-        return;
+        return true;
 
     } catch (const std::exception& e) {
         qDebug() << "异常:" << e.what();
-        return;
+        return false;
     }
 }
 

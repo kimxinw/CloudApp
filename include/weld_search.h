@@ -427,12 +427,13 @@ public:
      * @param max_limit 范围上限
      * @param negative false:保留范围内点云; true:保留范围外点云
      */
-    void filterPointCloud(const std::string& input_path,
+    bool filterPointCloud(const std::string& input_path,
                           const std::string& output_path,
                           const std::string& axis,
                           double min_limit,
                           double max_limit,
-                          bool negative = false);
+                          bool negative,
+                          QString& errorMessage);
 
     /**
      * @brief 过滤底板并将点云投影到底板面上
