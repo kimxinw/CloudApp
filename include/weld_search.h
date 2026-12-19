@@ -305,31 +305,11 @@ private:
     void updateRemainingIndices(std::vector<int>& remaining_indices,
                                 const std::vector<bool>& used);
 
-    std::vector<std::vector<int>> splitIntoContinuousSegments(
-        const std::vector<Point2D>& all_points,
-        const std::vector<int>& point_indices,
-        const std::vector<int>& inliers,
-        const Line2D& line);
-
     bool ransacFitLineWithIndices(const std::vector<Point2D>& all_points,
                                   const std::vector<int>& point_indices,
+                                  std::mt19937& generator,
                                   Line2D& best_line,
                                   std::vector<int>& best_inliers);
-
-    void computeEndpoints(const std::vector<Point2D>& all_points,
-                          const std::vector<int>& point_indices,
-                          const Line2D& line,
-                          Point2D& start,
-                          Point2D& end);
-
-    void projectPointToLine(const Point2D& point,
-                            const Line2D& line,
-                            Point2D& projected);
-
-    void refineLineWithInliers(const std::vector<Point2D>& all_points,
-                               const std::vector<int>& point_indices,
-                               const std::vector<int>& inliers,
-                               Line2D& line);
 
     // 圆弧相关方法
     bool ransacFitArcWithIndices(const std::vector<Point2D>& all_points,

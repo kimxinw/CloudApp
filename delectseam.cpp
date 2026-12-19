@@ -1,5 +1,5 @@
 #include "delectseam.h"
-#include "ui_delectseam.h"
+#include <ui_delectseam.h>
 
 #include <QEvent>
 #include <QListWidgetItem>

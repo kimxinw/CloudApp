@@ -1,5 +1,5 @@
 #include "opencvset.h"
-#include "ui_opencvset.h"
+#include <ui_opencvset.h>
 #include "importreconstructiondialog.h"
 #include "pointcloudreconstructionservice.h"
 #include <QMessageBox>
@@ -69,7 +69,6 @@ double x_b=0;//手眼标定时小车位置
 double y_b=0;//手眼标定时大车位置
 
 
-double h = 1960.0;
 
 cv::Size board_size(11, 8);
 float square_size = 20.0f;
@@ -2167,7 +2166,8 @@ void OpenCVSet::on_pushButton_21_clicked()
 
 void OpenCVSet::on_pushButton_22_clicked()
 {
-    double z = h-ui->h_edi->text().toDouble();
+    double z0 = ui->h0_edi->text().toDouble();
+    double z = ui->h_edi->text().toDouble();
     QString path = QDir::currentPath();
 
     QString cloudPath = m_currentCloudPath.isEmpty()
@@ -2186,7 +2186,7 @@ void OpenCVSet::on_pushButton_22_clicked()
         cloudPath.toLocal8Bit().toStdString(),
         saveCloudPath.toStdString(),
         "z",
-        0.0,
+        z0,
         z,
         false,
         errorMessage

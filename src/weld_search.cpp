@@ -17,6 +17,7 @@
 #include <Eigen/Core>
 #include <Eigen/Eigenvalues>
 
+#include <array>
 #include <unordered_map>
 #include <unordered_set>
 #include <queue>
@@ -2018,6 +2019,313 @@ void IterativeRANSACLineFitting::setArcMinContinuous(int min_pts) {
 namespace {
 
 constexpr double kGeometryEpsilon = 1e-9;
+// 直线提取参数。距离以调用方的横向容差和沿线基础间隙为尺度，单位 mm。
+namespace LinePolicy {
+constexpr unsigned seed = 5489u;          // 同一份有序点云可复算，整轮提取共用随机序列
+constexpr int refinePasses = 3;
+constexpr size_t window = 32;            // 候选断点左右各取的间距数
+constexpr size_t minSamples = 6;
+constexpr double pitchFactor = 3.6;       // 局部 P90 间距的倍数
+constexpr double gapLimit = 1.6;          // 自适应上限，基础 5 mm 时最多 8 mm
+constexpr double parallelAngle = 3.0;     // 度，无向锐角
+constexpr double overlapRatio = 0.8;      // 短段被覆盖的最低比例
+constexpr double joinOffset = 0.6;        // 拼接允许偏移 / 横向容差
+constexpr double recoveryRange = 2.0;     // 只回查不超过两倍基础间隙的断口
+constexpr double recoveryWidth = 1.65;    // 仅在断口内搜索边缘残点
+constexpr double duplicateOffset = 2.0;   // 去重允许偏移 / 横向容差
+constexpr double valleyRatio = 0.3;       // 两轨之间存在明显低谷时保留两侧
+constexpr double pairedRange = 4.0;       // 仅在可靠长边附近搜索平行弱边，单位为基础间隙
+constexpr double pairedRms = 0.5;         // 弱边均方根误差 / 横向容差
+constexpr double trackGap = 0.45;         // 同一模型内横向空带宽度 / 横向容差
+}
+
+double along(const Line2D& line, const Point2D& p)
+{
+    return -line.b * p.x + line.a * p.y;
+}
+
+double lateral(const Line2D& line, const Point2D& p)
+{
+    return line.a * p.x + line.b * p.y + line.c;
+}
+
+// 所有辅助函数均用原点云下标和单位法向量。半角公式也能处理协方差为零的竖直线。
+Line2D fitAxis(const std::vector<Point2D>& points, const std::vector<int>& ids)
+{
+    Point2D mean;
+    for (int i : ids) {
+        mean.x += points[i].x;
+        mean.y += points[i].y;
+    }
+    mean.x /= ids.size();
+    mean.y /= ids.size();
+    double xx = 0, xy = 0, yy = 0;
+    for (int i : ids) {
+        double x = points[i].x - mean.x, y = points[i].y - mean.y;
+        xx += x*x;
+        xy += x*y;
+        yy += y*y;
+    }
+    const double angle = 0.5 * std::atan2(2 * xy, xx - yy);
+    const double a = -std::sin(angle), b = std::cos(angle);
+    return Line2D(a, b, -(a * mean.x + b * mean.y));
+}
+
+WeldSeam2D makeSeam(const std::vector<Point2D>& points, std::vector<int> ids)
+{
+    WeldSeam2D seam;
+    seam.line = fitAxis(points, ids);
+    const auto& line = seam.line;
+    const auto ends = std::minmax_element(ids.begin(), ids.end(), [&](int i, int j) {
+        return along(line, points[i]) < along(line, points[j]);
+    });
+    auto foot = [&](const Point2D& p) {
+        const double r = lateral(line, p);
+        return Point2D(p.x - r * line.a, p.y - r * line.b);
+    };
+    seam.start = foot(points[*ends.first]);
+    seam.end = foot(points[*ends.second]);
+    seam.length = seam.start.distance(seam.end);
+    seam.angle = line.angle * 180.0 / M_PI;
+    seam.inlier_indices = std::move(ids);
+    return seam;
+}
+
+using Projections = std::vector<std::pair<double, int>>;
+
+bool continuousAt(const Projections& p, size_t cut, double baseGap)
+{
+    const double gap = p[cut].first - p[cut - 1].first;
+    if (gap <= baseGap) return true;
+    if (gap > baseGap * LinePolicy::gapLimit) return false;
+
+    // 仅对临界间隙估计密度。断点本身、重复采样、其他超限空洞不参与统计。
+    std::array<double, 2 * LinePolicy::window> steps;
+    size_t n = 0;
+    const size_t first = cut > LinePolicy::window ? cut - LinePolicy::window : 1;
+    for (size_t j = first; j < p.size() && j <= cut + LinePolicy::window; ++j) {
+        if (j == cut) continue;
+        const double step = p[j].first - p[j-1].first;
+        if (step > kGeometryEpsilon && step <= baseGap * LinePolicy::gapLimit)
+            steps[n++] = step;
+    }
+    if (n < LinePolicy::minSamples) return false;
+    const size_t rank = (n - 1) * 9 / 10;
+    std::nth_element(steps.begin(), steps.begin() + rank, steps.begin() + n);
+    return gap <= LinePolicy::pitchFactor * steps[rank];
+}
+
+std::vector<std::vector<int>> splitIntoContinuousSegments(
+    const std::vector<Point2D>& points, const std::vector<int>& ids,
+    const Line2D& line, double baseGap)
+{
+    Projections p;
+    p.reserve(ids.size());
+    for (int i : ids) p.emplace_back(along(line, points[i]), i);
+    std::sort(p.begin(), p.end());
+    std::vector<std::vector<int>> segments;
+    for (size_t i = 0; i < p.size(); ++i) {
+        if (i == 0 || !continuousAt(p, i, baseGap)) segments.emplace_back();
+        segments.back().push_back(p[i].second);
+    }
+    return segments;
+}
+
+// 两条薄筋边界可能同时落进 RANSAC 容差带。若横向有明显空带，只取较强的
+// 一轨，另一轨仍可参加下一轮拟合，避免中线被误当作焊缝。
+void selectTrack(const std::vector<Point2D>& points, const Line2D& line,
+                 double tolerance, size_t minimum, std::vector<int>& ids)
+{
+    if (ids.size() < 2 * minimum) return;
+    Projections offsets;
+    offsets.reserve(ids.size());
+    for (int i : ids) offsets.emplace_back(lateral(line, points[i]), i);
+    std::sort(offsets.begin(), offsets.end());
+    double widest = LinePolicy::trackGap * tolerance;
+    size_t split = 0;
+    for (size_t i = minimum; i + minimum <= offsets.size(); ++i) {
+        const double gap = offsets[i].first - offsets[i-1].first;
+        if (gap > widest) {
+            widest = gap;
+            split = i;
+        }
+    }
+    if (!split) return;
+    ids.clear();
+    const bool left = split >= offsets.size() - split;
+    for (size_t i = left ? 0 : split; i < (left ? split : offsets.size()); ++i)
+        ids.push_back(offsets[i].second);
+}
+
+// 在重叠区按两条拟合线的局部间隔归一化。即使距离很近，只要中间缺点、
+// 两侧各有一条独立的点带，就不能按重复段删除。
+bool separateTracks(const WeldSeam2D& a, const WeldSeam2D& b,
+                    const std::vector<Point2D>& points, double lo, double hi)
+{
+    size_t left = 0, middle = 0, right = 0;
+    for (const auto* seam : {&a, &b}) {
+        for (int i : seam->inlier_indices) {
+            const auto& p = points[i];
+            const double t = along(a.line, p);
+            if (t < lo || t > hi) continue;
+            const double r = lateral(a.line, p);
+            const Point2D foot(p.x - r*a.line.a, p.y - r*a.line.b);
+            const double dot = a.line.a*b.line.a + a.line.b*b.line.b;
+            const double offset = -lateral(b.line, foot) / dot;
+            if (std::abs(offset) < kGeometryEpsilon) continue;
+            const double u = r / offset;
+            if (std::abs(u) < 0.25) ++left;
+            else if (std::abs(u-1) < 0.25) ++right;
+            else if (u >= 0.25 && u <= 0.75) ++middle;
+        }
+    }
+    return middle < LinePolicy::valleyRatio * std::min(left, right);
+}
+
+// 两端已经独立成线时，用断口内未归属的实测点补证。只补局部缺口，
+// 不放宽整条焊缝的内点容差，也不借用已归属另一条筋边的点。
+bool joinSupported(WeldSeam2D& a, const WeldSeam2D& b,
+                   const std::vector<Point2D>& points, std::vector<bool>& used,
+                   double tolerance, double baseGap)
+{
+    auto ids = a.inlier_indices;
+    ids.insert(ids.end(), b.inlier_indices.begin(), b.inlier_indices.end());
+    const auto axis = fitAxis(points, ids);
+    auto interval = [&](const WeldSeam2D& s) {
+        double x = along(axis, s.start), y = along(axis, s.end);
+        return std::make_pair(std::min(x,y), std::max(x,y));
+    };
+    const auto u = interval(a), v = interval(b);
+    const double lo = std::min(u.second, v.second), hi = std::max(u.first, v.first);
+    const size_t originalSize = ids.size();
+    if (hi - lo > baseGap) {
+        for (size_t i = 0; i < points.size(); ++i) {
+            if (used[i]) continue;
+            const auto& p = points[i];
+            const double t = along(axis, p);
+            if (t > lo && t < hi &&
+                std::abs(lateral(axis,p)) <= LinePolicy::recoveryWidth * tolerance)
+                ids.push_back(static_cast<int>(i));
+        }
+    }
+    // 单个补点若在拟合带外，还要与断口两侧最近实测点的横向位置一致。
+    // 允许边界整体偏向一侧，但不让孤立的侧向噪声跨接两段。
+    if (ids.size() == originalSize + 1) {
+        const auto& p = points[ids.back()];
+        auto followsEdge = [&](const WeldSeam2D& seam) {
+            const auto& support = seam.inlier_indices;
+            const double t = along(axis, p);
+            auto distance = [&](int i) { return std::abs(along(axis, points[i]) - t); };
+            const int nearest = *std::min_element(support.begin(), support.end(),
+                [&](int i, int j) { return distance(i) < distance(j); });
+            return std::abs(lateral(axis, points[nearest]) - lateral(axis, p)) <= tolerance;
+        };
+        if (std::min(std::abs(lateral(a.line, p)), std::abs(lateral(b.line, p))) > tolerance &&
+            !(followsEdge(a) && followsEdge(b))) return false;
+    }
+    auto joined = makeSeam(points, std::move(ids));
+    // 合并后重新检查全部支撑点，避免经由第三段传递跨孔。
+    if (splitIntoContinuousSegments(points, joined.inlier_indices,
+                                    joined.line, baseGap).size() != 1) return false;
+    for (int i : joined.inlier_indices) used[i] = true;
+    a = std::move(joined);
+    return true;
+}
+
+// 稀疏侧可能不足以独立赢得全局 RANSAC。只在已确认直边的投影范围内
+// 寻找窄而连续的平行点带。两侧分别拟合，绝不以板宽方向的点补齐纵向间隙。
+void recoverParallelEdges(std::vector<WeldSeam2D>& seams, const std::vector<int>& remaining,
+                          const std::vector<Point2D>& points, std::vector<bool>& used,
+                          double tolerance, double baseGap, size_t minimum)
+{
+    const size_t count = seams.size();
+    const double cosLimit = std::cos(LinePolicy::parallelAngle * M_PI / 180.0);
+    for (size_t k = 0; k < count; ++k) {
+        // 两条线各自的两个端点都有横向误差。参考跨度不足以分辨夹角时，
+        // 不从残点推断配对边，尤其避免在弧形轮廓的短弦旁产生新碎段。
+        if (seams[k].length * std::sin(LinePolicy::parallelAngle * M_PI / 180.0)
+            < 4 * tolerance) continue;
+        const auto axis = seams[k].line;
+        const double start = along(axis, seams[k].start), end = along(axis, seams[k].end);
+        Projections offsets;
+        for (int i : remaining) {
+            if (used[i]) continue;
+            const double t = along(axis, points[i]), r = lateral(axis, points[i]);
+            if (t >= start && t <= end && std::abs(r) > LinePolicy::duplicateOffset * tolerance &&
+                std::abs(r) <= LinePolicy::pairedRange * baseGap)
+                offsets.emplace_back(r, i);
+        }
+        if (offsets.size() < minimum) continue;
+        std::sort(offsets.begin(), offsets.end());
+        for (size_t a = 0; a < offsets.size();) {
+            size_t b = a + 1;
+            while (b < offsets.size() && offsets[b].first - offsets[b-1].first <
+                   LinePolicy::trackGap * tolerance) ++b;
+            std::vector<int> band;
+            for (size_t j = a; j < b; ++j) band.push_back(offsets[j].second);
+            a = b;
+            if (band.size() < minimum) continue;
+            for (auto& ids : splitIntoContinuousSegments(points, band, axis, baseGap)) {
+                if (ids.size() < minimum) continue;
+                auto candidate = makeSeam(points, std::move(ids));
+                const auto& line = candidate.line;
+                if (std::abs(line.a*axis.a + line.b*axis.b) < cosLimit ||
+                    candidate.length < kGeometryEpsilon) continue;
+                double sum = 0;
+                for (int i : candidate.inlier_indices) {
+                    const double d = lateral(line, points[i]);
+                    sum += d*d;
+                }
+                if (std::sqrt(sum / candidate.inlier_indices.size()) >
+                    LinePolicy::pairedRms * tolerance) continue;
+                for (int i : candidate.inlier_indices) used[i] = true;
+                seams.push_back(std::move(candidate));
+            }
+        }
+    }
+}
+
+void consolidateLines(std::vector<WeldSeam2D>& seams, const std::vector<Point2D>& points,
+                      std::vector<bool>& used, double tolerance, double baseGap)
+{
+    // 优先保留支撑点多的模型。只在 T 切分前合并，切分后的相邻段不能再次拼接。
+    std::stable_sort(seams.begin(), seams.end(), [](const auto& a, const auto& b) {
+        return a.inlier_indices.size() > b.inlier_indices.size();
+    });
+    const double cosLimit = std::cos(LinePolicy::parallelAngle * M_PI / 180.0);
+    for (size_t i = 0; i < seams.size(); ++i) {
+        auto& a = seams[i];
+        for (size_t j = i + 1; j < seams.size();) {
+            const auto& b = seams[j];
+            const double dot = std::abs(a.line.a*b.line.a + a.line.b*b.line.b);
+            const double start = along(a.line, a.start), end = along(a.line, a.end);
+            const double x = along(a.line, b.start), y = along(a.line, b.end);
+            const double lo = std::max(start, std::min(x,y));
+            const double hi = std::min(end, std::max(x,y));
+            const double offset = std::max(std::abs(lateral(a.line, b.start)),
+                                           std::abs(lateral(a.line, b.end)));
+            if (dot < cosLimit || lo-hi > baseGap * LinePolicy::recoveryRange ||
+                offset > LinePolicy::duplicateOffset * tolerance ||
+                (hi > lo && separateTracks(a, b, points, lo, hi))) {
+                ++j;
+                continue;
+            }
+            if (offset <= LinePolicy::joinOffset * tolerance &&
+                joinSupported(a, b, points, used, tolerance, baseGap)) {
+                seams.erase(seams.begin() + j);
+                j = i + 1;
+                continue;
+            }
+            if (hi-lo >= LinePolicy::overlapRatio * b.length && a.length >= b.length) {
+                seams.erase(seams.begin() + j);
+                continue;
+            }
+            ++j;
+        }
+    }
+}
+
+
 constexpr double kMaxTIntersectionDistance = 4.0;
 constexpr double kMinTIntersectionAngleDeg = 45.0;
 constexpr double kMinSplitSegmentLength = 20.0;
@@ -2237,50 +2545,52 @@ void IterativeRANSACLineFitting::extractLines(const std::vector<Point2D>& points
                                               std::vector<int>& remaining_indices,
                                               std::vector<bool>& used,
                                               std::vector<WeldSeam2D>& seams) {
-    while (remaining_indices.size() >= static_cast<size_t>(min_points_to_fit_)) {
-        WeldSeam2D seam;
-        std::vector<int> best_inliers;
+    const size_t minimum = std::max(2, min_inliers_ / 2);
+    const size_t required = std::max({2, min_points_to_fit_, min_inliers_});
+    std::mt19937 generator(LinePolicy::seed);
+    // 仅在线拟合的候选池中排除失败模型，未被直线采用的点仍留给圆弧。
+    auto active = remaining_indices;
+    while (active.size() >= required) {
+        Line2D line;
+        std::vector<int> local;
+        if (!ransacFitLineWithIndices(points, active, generator, line, local)) break;
 
-        bool found = ransacFitLineWithIndices(points, remaining_indices,
-                                              seam.line, best_inliers);
-
-        if (!found || best_inliers.size() < static_cast<size_t>(min_inliers_)) {
-            break;
-        }
-
-        std::vector<std::vector<int>> continuous_segments =
-            splitIntoContinuousSegments(points, remaining_indices, best_inliers, seam.line);
-
-        for (const auto& segment : continuous_segments) {
-            if (segment.size() < static_cast<size_t>(min_inliers_ / 2)) continue;
-
-            WeldSeam2D continuous_seam;
-            continuous_seam.line = seam.line;
-
-            for (int idx : segment) {
-                continuous_seam.inlier_indices.push_back(remaining_indices[idx]);
-                used[remaining_indices[idx]] = true;
+        std::vector<int> ids;
+        for (int i : local) ids.push_back(active[i]);
+        // 精拟合后必须重新收集内点，否则随机采样线两侧会留下一条残带。
+        for (int pass = 0; pass < LinePolicy::refinePasses; ++pass) {
+            selectTrack(points, line, distance_threshold_, minimum, ids);
+            if (ids.size() < minimum) break;
+            line = fitAxis(points, ids);
+            std::vector<int> next;
+            for (int i : active) {
+                if (std::abs(lateral(line, points[i])) < distance_threshold_)
+                    next.push_back(i);
             }
-            computeEndpoints(points, continuous_seam.inlier_indices,
-                             continuous_seam.line, continuous_seam.start, continuous_seam.end);
-
-            continuous_seam.length = continuous_seam.start.distance(continuous_seam.end);
-            continuous_seam.angle = continuous_seam.line.angle * 180 / M_PI;
-
-            seams.push_back(continuous_seam);
+            if (next == ids) break;
+            ids.swap(next);
         }
-
-        for (const auto& segment : continuous_segments) {
-            for (int idx : segment) {
-                used[remaining_indices[idx]] = true;
-            }
+        selectTrack(points, line, distance_threshold_, minimum, ids);
+        const size_t previous = active.size();
+        for (auto& segment : splitIntoContinuousSegments(points, ids, line, max_gap_threshold_)) {
+            if (segment.size() < minimum) continue;
+            auto seam = makeSeam(points, std::move(segment));
+            if (seam.length < kGeometryEpsilon) continue;
+            for (int i : seam.inlier_indices) used[i] = true;
+            seams.push_back(std::move(seam));
         }
-        updateRemainingIndices(remaining_indices, used);
-
-        if (remaining_indices.size() < static_cast<size_t>(min_points_to_fit_)) {
-            break;
+        updateRemainingIndices(active, used);
+        if (active.size() == previous) {
+            // 整个模型只包含不连续散点，不能让它反复赢得一致集投票。
+            std::vector<bool> rejected(points.size(), false);
+            for (int i : local) rejected[active[i]] = true;
+            updateRemainingIndices(active, rejected);
+            if (active.size() == previous) break;
         }
     }
+    recoverParallelEdges(seams, remaining_indices, points, used,
+                         distance_threshold_, max_gap_threshold_, minimum);
+    consolidateLines(seams, points, used, distance_threshold_, max_gap_threshold_);
 }
 
 
@@ -2344,75 +2654,9 @@ void IterativeRANSACLineFitting::updateRemainingIndices(std::vector<int>& remain
     remaining_indices = new_remaining;
 }
 
-std::vector<std::vector<int>> IterativeRANSACLineFitting::splitIntoContinuousSegments(
-    const std::vector<Point2D>& all_points,
-    const std::vector<int>& point_indices,
-    const std::vector<int>& inliers,
-    const Line2D& line) {
-
-    if (inliers.empty()) return {};
-
-    std::vector<std::pair<double, int>> projected_points;
-
-    Point2D direction(-line.b, line.a);
-    double norm = std::sqrt(direction.x * direction.x + direction.y * direction.y);
-    if (norm > 0) {
-        direction.x /= norm;
-        direction.y /= norm;
-    }
-
-    double ref_x, ref_y;
-    if (std::abs(line.b) > 1e-6) {
-        ref_x = 0;
-        ref_y = -line.c / line.b;
-    } else {
-        ref_y = 0;
-        ref_x = -line.c / line.a;
-    }
-    Point2D ref_point(ref_x, ref_y);
-
-    for (int idx : inliers) {
-        const Point2D& p = all_points[point_indices[idx]];
-        Point2D vec(p.x - ref_point.x, p.y - ref_point.y);
-        double proj = vec.x * direction.x + vec.y * direction.y;
-        projected_points.push_back({proj, idx});
-    }
-
-    std::sort(projected_points.begin(), projected_points.end(),
-              [](const auto& a, const auto& b) { return a.first < b.first; });
-
-    std::vector<std::vector<int>> segments;
-    std::vector<int> current_segment;
-    double last_proj = projected_points[0].first;
-    current_segment.push_back(projected_points[0].second);
-
-    for (size_t i = 1; i < projected_points.size(); ++i) {
-        Point2D p1(all_points[point_indices[projected_points[i-1].second]].x,
-                   all_points[point_indices[projected_points[i-1].second]].y);
-        Point2D p2(all_points[point_indices[projected_points[i].second]].x,
-                   all_points[point_indices[projected_points[i].second]].y);
-        double actual_gap = p1.distance(p2);
-
-        if (actual_gap > max_gap_threshold_) {
-            if (current_segment.size() >= static_cast<size_t>(min_points_to_fit_ / 2)) {
-                segments.push_back(current_segment);
-            }
-            current_segment.clear();
-        }
-        current_segment.push_back(projected_points[i].second);
-        last_proj = projected_points[i].first;
-    }
-
-    if (!current_segment.empty() &&
-        current_segment.size() >= static_cast<size_t>(min_points_to_fit_ / 2)) {
-        segments.push_back(current_segment);
-    }
-
-    return segments;
-}
-
 bool IterativeRANSACLineFitting::ransacFitLineWithIndices(const std::vector<Point2D>& all_points,
                                                           const std::vector<int>& point_indices,
+                                                          std::mt19937& gen,
                                                           Line2D& best_line,
                                                           std::vector<int>& best_inliers) {
     if (point_indices.size() < static_cast<size_t>(min_points_to_fit_)) {
@@ -2420,10 +2664,8 @@ bool IterativeRANSACLineFitting::ransacFitLineWithIndices(const std::vector<Poin
     }
 
     best_inliers.clear();
-    int best_inlier_count = 0;
+    double bestScore = 0;
 
-    std::random_device rd;
-    std::mt19937 gen(rd());
     std::uniform_int_distribution<> dis(0, point_indices.size() - 1);
 
     for (int iter = 0; iter < max_iterations_; ++iter) {
@@ -2447,148 +2689,33 @@ bool IterativeRANSACLineFitting::ransacFitLineWithIndices(const std::vector<Poin
         line.b /= norm;
         line.c /= norm;
 
+        double score = 0;
         std::vector<int> inliers;
         for (size_t i = 0; i < point_indices.size(); ++i) {
-            double dist = line.pointDistance(all_points[point_indices[i]]);
+            const auto& p = all_points[point_indices[i]];
+            // 上面已归一化，避免在每个点上重复开方。
+            double dist = std::abs(line.a * p.x + line.b * p.y + line.c);
             if (dist < distance_threshold_) {
                 inliers.push_back(i);
+                // 残差越接近容差边界权重越低，抑制跨两条平行边斜穿的伪模型。
+                const double r = dist / distance_threshold_;
+                const double weight = 1.0 - r*r;
+                score += weight * weight;
             }
         }
 
-        if (inliers.size() > static_cast<size_t>(best_inlier_count)) {
-            best_inlier_count = inliers.size();
-            best_inliers = inliers;
+        if (inliers.size() >= static_cast<size_t>(min_inliers_) && score > bestScore) {
+            bestScore = score;
+            best_inliers = std::move(inliers);
             best_line = line;
         }
 
-        if (best_inlier_count > point_indices.size() * 0.8) {
+        if (bestScore > point_indices.size() * 0.8) {
             break;
         }
     }
 
-    if (best_inliers.size() >= static_cast<size_t>(min_points_to_fit_)) {
-        refineLineWithInliers(all_points, point_indices, best_inliers, best_line);
-    }
-
-    return best_inliers.size() >= static_cast<size_t>(min_inliers_);
-}
-
-void IterativeRANSACLineFitting::computeEndpoints(const std::vector<Point2D>& all_points,
-                                                  const std::vector<int>& point_indices,
-                                                  const Line2D& line,
-                                                  Point2D& start,
-                                                  Point2D& end) {
-    if (point_indices.empty()) return;
-
-    Point2D direction(-line.b, line.a);
-    double norm = std::sqrt(direction.x * direction.x + direction.y * direction.y);
-    if (norm > 0) {
-        direction.x /= norm;
-        direction.y /= norm;
-    }
-
-    double ref_x, ref_y;
-    if (std::abs(line.b) > 1e-6) {
-        ref_x = 0;
-        ref_y = -line.c / line.b;
-    } else {
-        ref_y = 0;
-        ref_x = -line.c / line.a;
-    }
-    Point2D ref_point(ref_x, ref_y);
-
-    std::vector<double> projections;
-    std::vector<int> indices;
-
-    for (int idx : point_indices) {
-        const Point2D& p = all_points[idx];
-        Point2D vec(p.x - ref_point.x, p.y - ref_point.y);
-        double proj = vec.x * direction.x + vec.y * direction.y;
-        projections.push_back(proj);
-        indices.push_back(idx);
-    }
-
-    auto min_it = std::min_element(projections.begin(), projections.end());
-    auto max_it = std::max_element(projections.begin(), projections.end());
-
-    int min_idx = indices[std::distance(projections.begin(), min_it)];
-    int max_idx = indices[std::distance(projections.begin(), max_it)];
-
-    start = Point2D(all_points[min_idx].x, all_points[min_idx].y);
-    end = Point2D(all_points[max_idx].x, all_points[max_idx].y);
-
-    projectPointToLine(start, line, start);
-    projectPointToLine(end, line, end);
-}
-
-void IterativeRANSACLineFitting::projectPointToLine(const Point2D& point,
-                                                    const Line2D& line,
-                                                    Point2D& projected) {
-    double denom = line.a * line.a + line.b * line.b;
-    if (denom < 1e-6) return;
-
-    projected.x = point.x - line.a * (line.a * point.x + line.b * point.y + line.c) / denom;
-    projected.y = point.y - line.b * (line.a * point.x + line.b * point.y + line.c) / denom;
-}
-
-void IterativeRANSACLineFitting::refineLineWithInliers(const std::vector<Point2D>& all_points,
-                                                       const std::vector<int>& point_indices,
-                                                       const std::vector<int>& inliers,
-                                                       Line2D& line) {
-    std::vector<Point2D> points;
-    for (int idx : inliers) {
-        points.push_back(all_points[point_indices[idx]]);
-    }
-
-    double sum_x = 0, sum_y = 0;
-    for (const auto& p : points) {
-        sum_x += p.x;
-        sum_y += p.y;
-    }
-    double mean_x = sum_x / points.size();
-    double mean_y = sum_y / points.size();
-
-    double cov_xx = 0, cov_xy = 0, cov_yy = 0;
-    for (const auto& p : points) {
-        double dx = p.x - mean_x;
-        double dy = p.y - mean_y;
-        cov_xx += dx * dx;
-        cov_xy += dx * dy;
-        cov_yy += dy * dy;
-    }
-
-    double trace = cov_xx + cov_yy;
-    double det = cov_xx * cov_yy - cov_xy * cov_xy;
-    double discriminant = std::sqrt(std::max(0.0, trace * trace / 4 - det));
-    double eig_val1 = trace / 2 + discriminant;
-    double eig_vec1_x, eig_vec1_y;
-
-    if (std::abs(cov_xy) > 1e-6) {
-        eig_vec1_x = eig_val1 - cov_yy;
-        eig_vec1_y = cov_xy;
-    } else {
-        eig_vec1_x = 1;
-        eig_vec1_y = 0;
-    }
-
-    double norm = std::sqrt(eig_vec1_x * eig_vec1_x + eig_vec1_y * eig_vec1_y);
-    if (norm > 1e-6) {
-        eig_vec1_x /= norm;
-        eig_vec1_y /= norm;
-    }
-
-    line.a = -eig_vec1_y;
-    line.b = eig_vec1_x;
-    line.c = -(line.a * mean_x + line.b * mean_y);
-
-    norm = std::sqrt(line.a * line.a + line.b * line.b);
-    if (norm > 1e-6) {
-        line.a /= norm;
-        line.b /= norm;
-        line.c /= norm;
-    }
-
-    line.angle = atan2(-line.a, line.b);
+    return !best_inliers.empty() && best_inliers.size() >= static_cast<size_t>(min_inliers_);
 }
 
 bool IterativeRANSACLineFitting::ransacFitArcWithIndices(const std::vector<Point2D>& all_points,
@@ -3971,12 +4098,7 @@ bool Weld_search::filterGroundFace(const std::string& input_path,
     seg.setInputCloud(g_cloud.makeShared());
     seg.segment(*new_inliers, *new_coeff);
 
-    Eigen::Vector3f new_normal(
-        new_coeff->values[0],
-        new_coeff->values[1],
-        new_coeff->values[2]
-        );
-    new_normal.normalize();
+    if (new_inliers->indices.empty()) return false;
 
     int idx = new_inliers->indices[0];
     float plane_height = g_cloud.points[idx].z-10;
@@ -3989,6 +4111,7 @@ bool Weld_search::filterGroundFace(const std::string& input_path,
     pass.setFilterLimits (0.0, plane_height);
     pass.setFilterLimitsNegative (false);
     pass.filter (g_cloud_out);
+    if (g_cloud_out.empty()) return false;
 
     pcl::StatisticalOutlierRemoval<pcl::PointXYZ> sor;
 
@@ -3998,8 +4121,10 @@ bool Weld_search::filterGroundFace(const std::string& input_path,
     sor.filter(g_cloud_out);    // 执行滤波，结果保存在cloud_filtered中
 
 
+    if (g_cloud_out.empty()) return false;
+    // idx 属于过滤前的点云，不能用于访问压缩后的数组。投影面统一为底板高度。
     for (auto& point : g_cloud_out.points) {
-        point.z = g_cloud_out.points[idx].z;
+        point.z = z0;
     }
 
     // 计算法线 - 使用K近邻更稳定
