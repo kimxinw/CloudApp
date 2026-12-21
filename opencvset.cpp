@@ -1,4 +1,5 @@
 #include "opencvset.h"
+#include "rib_topology.h"
 #include <ui_opencvset.h>
 #include "importreconstructiondialog.h"
 #include "pointcloudreconstructionservice.h"
@@ -2139,6 +2140,7 @@ void OpenCVSet::on_pushButton_21_clicked()
 
     // 4. 加载成功后记录当前点云路径
     m_currentCloudPath = cloudPath;
+    m_cloudStage = CloudStage::Raw;
 
     // 5. 清除旧点云和焊缝标记
     viewer->removeAllPointClouds();
@@ -2166,15 +2168,23 @@ void OpenCVSet::on_pushButton_21_clicked()
 
 void OpenCVSet::on_pushButton_22_clicked()
 {
-    double z0 = ui->h0_edi->text().toDouble();
-    double z = ui->h_edi->text().toDouble();
+    // 旧版界面仅提供平台上限，新版可指定下限。避免遮蔽底板对齐高度 z0。
+    const auto* lower = findChild<QLineEdit*>("h0_edi");
+    bool lowerOk = true, upperOk = false;
+    const double minZ = lower ? lower->text().toDouble(&lowerOk) : 0.0;
+    const double maxZ = ui->h_edi->text().toDouble(&upperOk);
+    if (!lowerOk || !upperOk || !std::isfinite(minZ) || !std::isfinite(maxZ) || minZ >= maxZ) {
+        addlog("平台过滤范围无效，请检查深度上下限");
+        return;
+    }
     QString path = QDir::currentPath();
 
     QString cloudPath = m_currentCloudPath.isEmpty()
     ? path + "/cloud.pcd"
     : m_currentCloudPath;
 
-    QString saveCloudPath = path + "/cloud_fitle.pcd";
+    m_cloudStage = CloudStage::Raw;
+    QString saveCloudPath = path + "/cloud_platform.pcd";
 
     // 检查 weldSearch 是否有效
     if (!weldSearch) {
@@ -2184,10 +2194,10 @@ void OpenCVSet::on_pushButton_22_clicked()
     QString errorMessage;
     bool success = weldSearch->filterPointCloud(
         cloudPath.toLocal8Bit().toStdString(),
-        saveCloudPath.toStdString(),
+        saveCloudPath.toLocal8Bit().toStdString(),
         "z",
-        z0,
-        z,
+        minZ,
+        maxZ,
         false,
         errorMessage
         );
@@ -2196,6 +2206,7 @@ void OpenCVSet::on_pushButton_22_clicked()
         return;
     }
 
+    m_cloudStage = CloudStage::Platform;
     addlog("平台过滤完成");
     addlog(QString("过滤后的点云已保存至：%1").arg(saveCloudPath));
 }
@@ -2206,13 +2217,14 @@ void OpenCVSet::on_pushButton_22_clicked()
 void OpenCVSet::on_pushButton_23_clicked()
 {
     QString path = QDir::currentPath();
-    QString cloudPath = path+"/cloud_fitle.pcd";
+    QString cloudPath = path + (m_cloudStage == CloudStage::Platform
+        ? "/cloud_platform.pcd" : "/cloud_fitle.pcd");
 
     qDebug()<<cloudPath;
     // 1. 先加载点云到临时对象
     pcl::PointCloud<pcl::PointXYZ> cloud;
 
-    if (pcl::io::loadPCDFile(cloudPath.toStdString(), cloud) == -1)
+    if (pcl::io::loadPCDFile(cloudPath.toLocal8Bit().toStdString(), cloud) == -1)
     {
         QMessageBox::warning(this, "警告", "点云加载失败!");
         return;
@@ -2243,11 +2255,54 @@ void OpenCVSet::on_pushButton_23_clicked()
 
 void OpenCVSet::on_pushButton_25_clicked()
 {
-    QString path = QDir::currentPath();
-    QString cloudPath = path+"/cloud_fitle.pcd";
+    const QDir dir = QDir::current();
+    if (m_cloudStage == CloudStage::Raw || !dir.exists("cloud_platform.pcd")) {
+        addlog("请先对当前点云执行平台过滤");
+        return;
+    }
+    m_cloudStage = CloudStage::Platform;
+    rib::Scene scene;
+    QString error;
+    if (!rib::prepare(dir.filePath("cloud_platform.pcd").toLocal8Bit().toStdString(),
+                      dir.filePath("cloud_fitle.pcd").toLocal8Bit().toStdString(),
+                      scene, error, dir.absolutePath())) {
+        addlog("底板过滤失败：" + error);
+        return;
+    }
+    axis = scene.axis;
+    angle = scene.angle;
+    z0 = scene.z0;
+    m_cloudStage = CloudStage::Boundary;
+    addlog(QString("底板过滤完成，底板高度 %1 mm，边界点 %2 个")
+           .arg(z0, 0, 'f', 2).arg(scene.boundary.size()));
+}
 
-    weldSearch->filterGroundFace(cloudPath.toStdString(),cloudPath.toStdString(),axis,angle,z0);
-    addlog("焊缝轮廓提取成功");
+bool OpenCVSet::loadFilteredScene(rib::Scene& scene)
+{
+    if (m_cloudStage == CloudStage::Raw || m_cloudStage == CloudStage::Platform) {
+        addlog("请先对当前点云完成平台过滤和底板过滤");
+        return false;
+    }
+    const QDir dir = QDir::current();
+    if (!dir.exists("cloud_scene.json") && !dir.exists("cloud_platform.pcd")) {
+        // 兼容升级前仅保存二维边界的项目。没有高度证据时沿用原提取流程。
+        if (pcl::io::loadPCDFile(dir.filePath("cloud_fitle.pcd").toLocal8Bit().toStdString(),
+                                 scene.boundary) < 0 || scene.boundary.empty()) {
+            addlog("未找到边界点云，请先完成平台过滤和底板过滤");
+            return false;
+        }
+        addlog("旧版二维边界没有三维拓扑信息，请重新过滤以启用分层识别");
+        return true;
+    }
+    QString error;
+    if (!rib::load(dir.absolutePath(), scene, error)) {
+        addlog(error);
+        return false;
+    }
+    axis = scene.axis;
+    angle = scene.angle;
+    z0 = scene.z0;
+    return true;
 }
 
 // 绘制圆弧时，如果是优弧，需要特殊处理
@@ -2630,35 +2685,23 @@ void visualizeWeldSeams(const std::vector<Point2D>& points,
 void OpenCVSet::on_pushButton_26_clicked()
 {
     QString path = QDir::currentPath();
-    QString cloudPath = path + "/cloud_fitle.pcd";
-
-    pcl::PointCloud<pcl::PointXYZ> cloud;
-    if (pcl::io::loadPCDFile(cloudPath.toStdString(), cloud) == -1) {
-        addlog("点云加载失败!");
-        return;
+    rib::Scene scene;
+    if (!loadFilteredScene(scene)) return;
+    const auto& cloud = scene.boundary;
+    std::vector<WeldSeam2D> seams;
+    std::vector<WeldArc2D> arcs;
+    if (scene.aligned.empty()) {
+        seams = std::get<0>(WeldSeamExtractor::extractSeamsAndArcs(
+            cloud, 2, 150, 600, 50, 5, 1, 150, 100, 200, 0.35, 0.01, 2));
+    } else {
+        auto result = rib::extract(scene);
+        if (!rib::saveGraph(path + "/rib_topology.json", result))
+            addlog("肋板拓扑记录保存失败");
+        addlog(QString("候选结构边 %1 条，配对 %2 组，连接节点 %3 处")
+               .arg(result.graph.at("edges").size()).arg(result.graph.at("pairs").size())
+               .arg(result.graph.at("nodes").size()));
+        seams = std::move(result.seams);
     }
-
-    if (cloud.empty()) {
-        addlog("点云为空!");
-        return;
-    }
-    // 功能1: 提取直线和圆弧
-    auto [seams, arcs] = WeldSeamExtractor::extractSeamsAndArcs(
-        cloud,
-        2.0,    // distance_threshold
-        150,    // min_inliers
-        600,    // max_iterations
-        50,     // min_points_to_fit
-        5.0,    // max_gap
-        1.0,    // arc_dist_threshold
-        150,    // min_arc_inliers
-        100.0,   // arc_min_radius
-        200.0,   // arc_max_radius
-        0.35,   // arc_outlier_ratio
-        0.01,   // arc_angle_tolerance
-        2       // arc_min_continuous
-        );
-    arcs.clear();
     std::vector<Point2D> points_2d;
     for (const auto& point : cloud.points) {
         // 根据你的投影平面选择坐标
@@ -2709,6 +2752,7 @@ void OpenCVSet::on_pushButton_26_clicked()
     QString pic_path = path + "/weld_seams_and_arcs_result.png";
 
     QStringList seam_items;
+    QVector<int> reviewIndices;
     for (int i = 0; i < static_cast<int>(seams.size()); ++i) {
         const WeldSeam2D& seam = seams[i];
         seam_items.append(
@@ -2719,9 +2763,19 @@ void OpenCVSet::on_pushButton_26_clicked()
                 .arg(seam.start.y, 0, 'f', 1)
                 .arg(seam.end.x, 0, 'f', 1)
                 .arg(seam.end.y, 0, 'f', 1));
+        if (seam.rib.id) {
+            const QString side = seam.rib.side == 0 ? "单边" : seam.rib.side > 0 ? "A侧" : "B侧";
+            seam_items.last().prepend(QString("肋板%1 %2  ").arg(seam.rib.id).arg(side));
+            if (seam.rib.review) {
+                reviewIndices.push_back(i);
+                seam_items.last().prepend(QString("[待复核 根部覆盖%1%] ")
+                    .arg(qRound(100*seam.rib.rootCoverage)));
+            }
+        }
     }
 
     QStringList vertical_seam_items;
+    QVector<int> verticalReview;
     for (int i = 0; i < static_cast<int>(vertical_seam_points.size()); ++i) {
         const Point2D &point = vertical_seam_points[i];
         vertical_seam_items.append(
@@ -2729,12 +2783,18 @@ void OpenCVSet::on_pushButton_26_clicked()
                 .arg(i + 1)
                 .arg(point.x, 0, 'f', 1)
                 .arg(point.y, 0, 'f', 1));
+        if (detected_vertical_seams[i].review) {
+            verticalReview.push_back(i);
+            vertical_seam_items.last().prepend("[待复核] ");
+        }
     }
 
     DelectSeam ds(this);
     ds.addpic(pic_path);
-    ds.setSeamItems(seam_items);
-    ds.setVerticalSeamItems(vertical_seam_items);
+    ds.setSeamItems(seam_items, reviewIndices);
+    if (!reviewIndices.isEmpty())
+        addlog(QString("%1 条候选焊缝需复核根部或交点，已默认取消勾选").arg(reviewIndices.size()));
+    ds.setVerticalSeamItems(vertical_seam_items, verticalReview);
     ds.setSeamHitLines(seam_hit_lines);
     ds.setVerticalSeamHitPoints(vertical_seam_hit_points);
     ds.setArcDeletionVisible(false);
@@ -2841,6 +2901,7 @@ void OpenCVSet::on_pushButton_26_clicked()
         addlog("JSON文件生成成功!");
     } else {
         addlog("JSON文件生成失败!");
+        return;
     }
     weldSearch->process_welding_system("weld_seams_output.json","./weldseam");
 
@@ -2962,11 +3023,13 @@ void OpenCVSet::mergePointClouds(QString path1, QString path2,int i)
     QString cloudPath = QDir::currentPath() + "/cloud.pcd";
     if (pcl::io::savePCDFileBinary(cloudPath.toStdString(), *merged) == 0) {
         m_currentCloudPath.clear();
+        m_cloudStage = CloudStage::Raw;
         qDebug() << "Save successful!";
     } else {
         qDebug() << "Save failed, trying ASCII...";
         if (pcl::io::savePCDFile(cloudPath.toStdString(), *merged) == 0) {
             m_currentCloudPath.clear();
+            m_cloudStage = CloudStage::Raw;
             qDebug() << "ASCII save successful!";
         }
     }
@@ -4176,18 +4239,9 @@ void OpenCVSet::on_pushButton_5_clicked()
 void OpenCVSet::on_pushButton_7_clicked()
 {
     QString path = QDir::currentPath();
-    QString cloudPath = path + "/cloud_fitle.pcd";
-
-    pcl::PointCloud<pcl::PointXYZ> cloud;
-    if (pcl::io::loadPCDFile(cloudPath.toStdString(), cloud) == -1) {
-        addlog("点云加载失败!");
-        return;
-    }
-
-    if (cloud.empty()) {
-        addlog("点云为空!");
-        return;
-    }
+    rib::Scene scene;
+    if (!loadFilteredScene(scene)) return;
+    const auto& cloud = scene.boundary;
     // 功能1: 提取直线和圆弧
     auto [seams, arcs] = WeldSeamExtractor::extractSeamsAndArcs(
         cloud,
@@ -4330,6 +4384,7 @@ label:
         addlog("JSON文件生成成功!");
     } else {
         addlog("JSON文件生成失败!");
+        return;
     }
     weldSearch->process_welding_system("weld_seams_output.json","./weldseam");
 

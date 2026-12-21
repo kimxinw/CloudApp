@@ -1,0 +1,28 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "msvc-release",
+      "displayName": "CloudApp | VS 2022 x64 | Qt 6 Release",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/cmake-msvc",
+      "cacheVariables": {
+        "CMAKE_CONFIGURATION_TYPES": "Release",
+        "CMAKE_PREFIX_PATH": "D:/QT/6.7.3/msvc2019_64",
+        "OpenCV_DIR": "D:/opencv/opencv4110/build/x64/vc16/lib",
+        "VTK_DIR": "D:/VTK_Qt6_9.1/install/lib/cmake/vtk-9.1",
+        "PCL_DIR": "D:/PCL 1.12.1/cmake",
+        "Boost_COMPILER": "-vc142",
+        "Boost_USE_STATIC_LIBS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "msvc-release",
+      "configurePreset": "msvc-release",
+      "configuration": "Release"
+    }
+  ]
+}

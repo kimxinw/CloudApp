@@ -1,19 +1,12 @@
-#include "weld_search.h"
-#include <pcl/visualization/pcl_visualizer.h>
-#include <pcl/io/ply_io.h>
-#include <pcl/io/pcd_io.h>
-#include <pcl/sample_consensus/method_types.h>
-#include <pcl/sample_consensus/model_types.h>
-#include <pcl/segmentation/sac_segmentation.h>
-#include <pcl/common/transforms.h>
-#include <pcl/filters/statistical_outlier_removal.h>
-#include <pcl/features/normal_3d.h>
-#include <pcl/features/boundary.h>
-#include <pcl/search/kdtree.h>
-#include <pcl/PointIndices.h>
-#include <pcl/filters/extract_indices.h>
-#include <pcl/filters/radius_outlier_removal.h>
-
+#include "rib_topology.h"
+#include <map>
+#include <functional>
+#include <iomanip>
+#include <numeric>
+#include <set>
+#include <filesystem>
+#include <chrono>
+#include <ctime>
 #include <Eigen/Core>
 #include <Eigen/Eigenvalues>
 
@@ -118,6 +111,7 @@ inline double safe_stod(const std::string& s, double default_val = 0.0) {
 struct WeldSeamInfo  {
     int id;              // 焊缝序号
     int group_id;        // 分组序号
+    RibTag rib;
     Vec3 start_point;    // 起点坐标（3D）
     Vec3 end_point;      // 终点坐标（3D）
     Vec3 direction;      // 方向向量
@@ -187,6 +181,13 @@ struct WeldSeamInfo  {
             }
         }
 
+        // 旧文件无 rib_id，仍沿用原来的几何分组。
+        if (json_str.find("\"rib_id\"") != std::string::npos) {
+            const auto data = nlohmann::json::parse(json_str);
+            seam.rib.id = data.at("rib_id").get<int>();
+            seam.rib.side = data.at("rib_side").get<int>();
+            seam.rib.review = data.value("requires_review", false);
+        }
         // 提取start_point [x, y, z]
         seam.start_point = parse_vec3(json_str, "\"start_point\"");
 
@@ -623,6 +624,26 @@ public:
         // 6.1：首先按焊接位置分组
         std::unordered_map<WeldPosition, std::vector<int>> position_groups;
         for (const auto& seam : seams) {
+            // 同一结构边被 T 点或开口切出的任务连续安排，但始终保留各自起止点。
+            if (seam.rib.id && seam.weld_position == WeldPosition::FLAT) {
+                auto group = std::find_if(groups.begin(), groups.end(), [&](const SeamGroup& g) {
+                    const auto& ref = find_seam_by_id(seams, g.seam_ids.front());
+                    return ref.rib.id == seam.rib.id && ref.rib.side == seam.rib.side &&
+                           ref.weld_type == seam.weld_type;
+                });
+                if (group == groups.end()) {
+                    SeamGroup g{};
+                    g.group_id = int(groups.size()+1);
+                    g.weld_position = seam.weld_position;
+                    g.weld_type = seam.weld_type;
+                    g.plate_thickness = seam.plate_thickness;
+                    g.seam_ids.push_back(seam.id);
+                    groups.push_back(g);
+                } else {
+                    group->seam_ids.push_back(seam.id);
+                }
+                continue;
+            }
             position_groups[seam.weld_position].push_back(seam.id);
         }
 
@@ -702,6 +723,9 @@ public:
                 if (assigned.count(other_sid)) continue;
 
                 const WeldSeamInfo & other_seam = find_seam_by_id(seams, other_sid);
+                // 后续距离聚类只允许在同一肋板同一侧内进行，不能跨板重组。
+                if (ref_seam.rib.id != other_seam.rib.id || ref_seam.rib.side != other_seam.rib.side)
+                    continue;
                 if (direction_cosine(ref_seam.direction, other_seam.direction) >= DIRECTION_PARALLEL_THRESHOLD) {
                     cluster.push_back(other_sid);
                     assigned.insert(other_sid);
@@ -1665,10 +1689,14 @@ public:
             if (!group) continue;
 
             // 组内规划
-            auto path = planner.plan_group(*group, input_seams, last_vertical_end);
+            // 拓扑区间已沿原边顺序排列。保持分段，不允许 GA 交换到孔洞另一侧再折返。
+            const bool ordered = !group->seam_ids.empty() &&
+                find_seam_by_id(input_seams, group->seam_ids.front()).rib.id != 0;
+            auto path = ordered ? group->seam_ids :
+                planner.plan_group(*group, input_seams, last_vertical_end);
 
             // 优化
-            auto optimized = optimizer.genetic_algorithm(path, input_seams);
+            auto optimized = ordered ? path : optimizer.genetic_algorithm(path, input_seams);
 
             // 添加结果
             for (int sid : optimized) {
@@ -1791,6 +1819,10 @@ public:
             }
             file << "    {\n";
             file << "      \"seam_id\": " << seam.id << ",\n";
+            if (seam.rib.id) {
+                file << "      \"rib_id\": " << seam.rib.id << ",\n";
+                file << "      \"rib_side\": " << seam.rib.side << ",\n";
+            }
             file << "      \"start_point\": [" << seam.start_point.x << ", " << seam.start_point.y << ", " << seam.start_point.z << "],\n";
             file << "      \"end_point\": [" << seam.end_point.x << ", " << seam.end_point.y << ", " << seam.end_point.z << "],\n";
             file << "      \"direction\": [" << seam.direction.x << ", " << seam.direction.y << ", " << seam.direction.z << "],\n";
@@ -2520,6 +2552,18 @@ void splitLinesAtTIntersections(
 
 } // namespace
 
+std::vector<WeldSeam2D> IterativeRANSACLineFitting::extractLineCandidates(
+    const std::vector<Point2D>& points)
+{
+    std::vector<int> remaining;
+    remaining.reserve(points.size());
+    for (size_t i = 0; i < points.size(); ++i) remaining.push_back(static_cast<int>(i));
+    std::vector<bool> used(points.size(), false);
+    std::vector<WeldSeam2D> edges;
+    extractLines(points, remaining, used, edges);
+    return edges;
+}
+
 // 主要提取函数实现
 std::tuple<std::vector<WeldSeam2D>, std::vector<WeldArc2D>>
 IterativeRANSACLineFitting::extractAllWeldSeamsAndArcs(const std::vector<Point2D>& points) {
@@ -3151,7 +3195,8 @@ WeldSeamExtractor::ExtractionResult3D WeldSeamExtractor::convertAndGroupTo3D(
         seams3d[i].end.z = z0;
         seams3d[i].length = seams[i].length;
 
-        seams3d[i].original_index = i;   // 新增
+        seams3d[i].original_index = i;
+        seams3d[i].rib = seams[i].rib;
 
         Eigen::Vector4f start_homo(seams3d[i].start.x, seams3d[i].start.y, seams3d[i].start.z, 1.0f);
         Eigen::Vector4f end_homo(seams3d[i].end.x, seams3d[i].end.y, seams3d[i].end.z, 1.0f);
@@ -3310,6 +3355,9 @@ WeldSeamExtractor::ExtractionResult3D WeldSeamExtractor::convertAndGroupTo3D(
             Point2D p_s(seams_copy[j].start.x, seams_copy[j].start.y);
             Point2D p_e(seams_copy[j].end.x, seams_copy[j].end.y);
 
+            const auto& first = seams_copy[i].rib;
+            const auto& second = seams_copy[j].rib;
+            if (first.id != second.id || first.side != second.side) continue;
             if (seams_copy[i].line.pointDistance(p_s) < group_threshold &&
                 seams_copy[i].line.pointDistance(p_e) < group_threshold) {
                 group.push_back(seams3d_copy[j]);
@@ -3321,6 +3369,8 @@ WeldSeamExtractor::ExtractionResult3D WeldSeamExtractor::convertAndGroupTo3D(
     if (do_clockwise_sort) {
         // 7. 顺时针排序直线
         for (auto& group : result.grouped_seams) {
+            // 拓扑边的顺序来自沿边参数，不按共线段的质心极角翻转。
+            if (!group.empty() && group.front().rib.id) continue;
             double sum_x = 0, sum_y = 0;
             for (const auto& weld : group) {
                 sum_x += weld.start.x + weld.end.x;
@@ -3529,6 +3579,7 @@ WeldSeamExtractor::ExtractionResult3D WeldSeamExtractor::convertAndGroupTo3D(
         struct CandidatePoint {
             double x, y, z;
             double angle;
+            bool review;
         };
 
         std::vector<CandidatePoint> candidates;
@@ -3564,6 +3615,18 @@ WeldSeamExtractor::ExtractionResult3D WeldSeamExtractor::convertAndGroupTo3D(
                         double dist = pairs[k].ep_i->distance(*pairs[k].ep_j);
                         if (dist < connection_threshold) {
                             CandidatePoint cand;
+                            cand.review = seams[i].rib.review || seams[j].rib.review;
+                            if (seams[i].rib.id || seams[j].rib.id) {
+                                // 孔洞端点、近邻背面和仅投影相交的两条边不能生成立焊缝。
+                                bool shared = false;
+                                for (const auto& a : seams[i].joints)
+                                    for (const auto& b : seams[j].joints)
+                                        if (a.distance(b) < 1e-5 &&
+                                            a.distance(*pairs[k].ep_i) < connection_threshold &&
+                                            a.distance(*pairs[k].ep_j) < connection_threshold)
+                                            shared = true;
+                                if (!shared) continue;
+                            }
                             // 交点位置：两个靠近端点的中点（2D）
                             cand.x = (pairs[k].ep_i->x + pairs[k].ep_j->x) / 2.0;
                             cand.y = (pairs[k].ep_i->y + pairs[k].ep_j->y) / 2.0;
@@ -3631,7 +3694,8 @@ WeldSeamExtractor::ExtractionResult3D WeldSeamExtractor::convertAndGroupTo3D(
                 double dy = candidates[i].y - candidates[j].y;
                 double dz = candidates[i].z - candidates[j].z;
                 double dist = sqrt(dx*dx + dy*dy + dz*dz);
-                if (dist < VERTICAL_POS_THRESHOLD) {
+                if (dist < (seams.front().rib.id ? kCutPointMergeDistance :
+                            VERTICAL_POS_THRESHOLD)) {
                     union_set(i, j);
                 }
             }
@@ -3647,6 +3711,7 @@ WeldSeamExtractor::ExtractionResult3D WeldSeamExtractor::convertAndGroupTo3D(
 
         // 3. 每个大组内：位置取平均，再按角度分子组
         std::vector<Point2D> v_p;
+        std::vector<bool> review;
 
         for (auto& kv : groups) {
             const std::vector<int>& group_indices = kv.second;
@@ -3700,6 +3765,8 @@ WeldSeamExtractor::ExtractionResult3D WeldSeamExtractor::convertAndGroupTo3D(
                 p.y = avg_y;
                 p.angle = avg_angle;
                 v_p.push_back(p);
+                review.push_back(std::any_of(group_indices.begin(), group_indices.end(),
+                    [&](int index) { return candidates[index].review; }));
             }
         }
 
@@ -3715,6 +3782,7 @@ WeldSeamExtractor::ExtractionResult3D WeldSeamExtractor::convertAndGroupTo3D(
             result.vertical_seams[i].end.y = v_p[i].y;
             result.vertical_seams[i].end.z = z0 - vertical_length;
             result.vertical_seams[i].angle = v_p[i].angle;
+            result.vertical_seams[i].review = review[i];
 
             Eigen::Vector4f start_homo(result.vertical_seams[i].start.x,
                                        result.vertical_seams[i].start.y,
@@ -3803,6 +3871,11 @@ bool WeldSeamExtractor::generateJSON(
             file << "    {\n";
             file << "      \"id\": " << id << ",\n";
             file << "      \"group_id\": " << group_id << ",\n";
+            if (seam.rib.id) {
+                file << "      \"rib_id\": " << seam.rib.id << ",\n";
+                file << "      \"rib_side\": " << seam.rib.side << ",\n";
+                file << "      \"requires_review\": " << (seam.rib.review ? "true" : "false") << ",\n";
+            }
             file << "      \"start_point\": [" << start.x << ", " << start.y << ", " << start.z << "],\n";
             file << "      \"end_point\": [" << end.x << ", " << end.y << ", " << end.z << "],\n";
             file << "      \"direction\": [" << direction.x << ", " << direction.y << ", " << direction.z << "],\n";
@@ -3816,9 +3889,9 @@ bool WeldSeamExtractor::generateJSON(
             file << "      \"end_angle\": " <<seam.end_stye<<",\n";
             file << "      \"azimuth\": " << azimuth << ",\n";
             file << "      \"elevation\": " << elevation << ",\n";
-            file << "      \"angle_deg\": 0\n";
+            file << "      \"angle_deg\": 0,\n";
             file << "      \"start_stye\": " <<seam.start_stye<<",\n";
-            file << "      \"end_stye\": " <<seam.end_stye<<",\n";
+            file << "      \"end_stye\": " <<seam.end_stye<<"\n";
             file << "    }";
             if (!(id == getTotalCount(grouped_seams, grouped_seams_with_arc, grouped_arcs, vertical_seams))) {
                 file << ",";
@@ -3960,7 +4033,7 @@ bool WeldSeamExtractor::generateJSON(
     file << "  ]\n";
 
     file.close();
-    return true;
+    return !file.fail();
 }
 
 
@@ -4026,334 +4099,17 @@ bool Weld_search::filterGroundFace(const std::string& input_path,
                       float& angle,
                       float& z0)
 {
-    if (pcl::io::loadPCDFile(input_path, g_cloud) == -1)
-    {
-        qDebug()<<"点云加载失败!";
+    rib::Scene scene;
+    QString error;
+    if (!rib::prepare(input_path, output_path, scene, error)) {
+        qWarning() << error;
         return false;
     }
-
-    if (g_cloud.empty())
-    {
-        qDebug()<<"点云为空!";
-        return false;
-    }
-    //对点云进行旋转，使其与Z轴重合
-    // 2. 创建分割对象并设置参数
-    pcl::ModelCoefficients::Ptr coefficients(new pcl::ModelCoefficients);
-    pcl::PointIndices::Ptr inliers(new pcl::PointIndices);
-    pcl::SACSegmentation<pcl::PointXYZ> seg;
-
-    seg.setOptimizeCoefficients(true);          // 开启系数优化
-    seg.setModelType(pcl::SACMODEL_PLANE);      // 平面模型
-    seg.setMethodType(pcl::SAC_RANSAC);         // RANSAC算法
-    seg.setDistanceThreshold(2);             // 距离阈值（根据点云精度调整）
-    seg.setMaxIterations(1000);                 // 最大迭代次数
-    seg.setInputCloud(g_cloud.makeShared());
-
-    // 3. 执行分割
-    seg.segment(*inliers, *coefficients);
-
-    if (inliers->indices.empty()) {
-        qDebug()<<"未能拟合出平面模型";
-        return false;
-    }
-    // 5. 提取法向量
-    Eigen::Vector3f normal(
-        coefficients->values[0],
-        coefficients->values[1],
-        coefficients->values[2]
-        );
-
-    normal.normalize();  // 确保单位向量
-    Eigen::Vector3f target(0.0f, 0.0f, 1.0f);  // 目标Z轴方向
-    axis = normal.cross(target);
-    angle = acos(normal.dot(target));
-    // 处理特殊情况：法向量已经与Z轴对齐
-    Eigen::Matrix4f transform = Eigen::Matrix4f::Identity();
-
-    if (axis.norm() < 1e-6) {
-        // 法向量已经平行于Z轴
-        if (normal.dot(target) > 0) {
-            qDebug()<<"底板已经是水平状态，无需旋转";
-        } else {
-            // 法向量指向Z轴负方向，需要旋转180度
-            qDebug()<<"法向量指向下方，旋转180度";
-            Eigen::AngleAxisf rotation(M_PI, Eigen::Vector3f::UnitX());
-            transform.block<3,3>(0,0) = rotation.matrix();
-        }
-    } else {
-        // 正常情况：构造旋转矩阵
-        axis.normalize();
-        Eigen::AngleAxisf rotation(angle, axis);
-        transform.block<3,3>(0,0) = rotation.matrix();
-    }
-
-    // ========== 3. 应用变换到点云 ==========
-    pcl::transformPointCloud(g_cloud, g_cloud, transform);
-
-    // ========== 4. 验证变换后的法向量 ==========
-    // 重新拟合变换后的点云平面，验证法向量
-    pcl::ModelCoefficients::Ptr new_coeff(new pcl::ModelCoefficients);
-    pcl::PointIndices::Ptr new_inliers(new pcl::PointIndices);
-    seg.setInputCloud(g_cloud.makeShared());
-    seg.segment(*new_inliers, *new_coeff);
-
-    if (new_inliers->indices.empty()) return false;
-
-    int idx = new_inliers->indices[0];
-    float plane_height = g_cloud.points[idx].z-10;
-    z0=g_cloud.points[idx].z;
-
-    pcl::PassThrough<pcl::PointXYZ> pass;
-
-    pass.setInputCloud (g_cloud.makeShared());
-    pass.setFilterFieldName ("z");
-    pass.setFilterLimits (0.0, plane_height);
-    pass.setFilterLimitsNegative (false);
-    pass.filter (g_cloud_out);
-    if (g_cloud_out.empty()) return false;
-
-    pcl::StatisticalOutlierRemoval<pcl::PointXYZ> sor;
-
-    sor.setInputCloud(g_cloud_out.makeShared());
-    sor.setMeanK(100);               // 100--50设置用于计算平均距离的邻域点数量(k值)，常见取值为20-100
-    sor.setStddevMulThresh(1.0);    // 1--1.5设置标准差倍数阈值(multiplier)，标准差倍数通常取1.0或2.0
-    sor.filter(g_cloud_out);    // 执行滤波，结果保存在cloud_filtered中
-
-
-    if (g_cloud_out.empty()) return false;
-    // idx 属于过滤前的点云，不能用于访问压缩后的数组。投影面统一为底板高度。
-    for (auto& point : g_cloud_out.points) {
-        point.z = z0;
-    }
-
-    // 计算法线 - 使用K近邻更稳定
-    pcl::NormalEstimation<pcl::PointXYZ, pcl::Normal> normal_est;
-    pcl::search::KdTree<pcl::PointXYZ>::Ptr tree(new pcl::search::KdTree<pcl::PointXYZ>);
-
-    pcl::PointCloud<pcl::Normal> normals;
-
-    normal_est.setInputCloud(g_cloud_out.makeShared());
-    normal_est.setSearchMethod(tree);
-    normal_est.setKSearch(20);  // 使用K近邻而非半径20--10
-    normal_est.compute(normals);
-
-    if (normals.empty()) {
-        qDebug()<<"法线计算失败，请检查点云数据!";
-        return false;
-    }
-
-    // 边界估计
-    pcl::PointCloud<pcl::Boundary> boundaries;
-    pcl::BoundaryEstimation<pcl::PointXYZ, pcl::Normal, pcl::Boundary> boundary_est;
-
-    boundary_est.setInputCloud(g_cloud_out.makeShared());
-    boundary_est.setInputNormals(normals.makeShared());
-    boundary_est.setSearchMethod(tree);
-    boundary_est.setKSearch(30);//30--15
-    boundary_est.setAngleThreshold(M_PI / 2.0);//2--3
-    boundary_est.compute(boundaries);
-
-    g_cloud = g_cloud_out;
-
-    g_cloud_out.clear();  // 清空旧数据
-    // 提取边界点
-    int boundary_count = 0;
-    for (size_t i = 0; i < boundaries.size(); ++i) {
-        if (boundaries[i].boundary_point > 0) {
-            g_cloud_out.push_back(g_cloud.points[i]);
-            boundary_count++;
-        }
-    }
-
-    if (g_cloud_out.empty()) {
-        qDebug()<<"未检测到边界点，请调整参数!";
-        return false;
-    }
-
-
-    pcl::io::savePCDFile(output_path,g_cloud_out);
-    qDebug()<<"焊缝边界已保存到cloud_fitle.pcd文件中";
-
+    axis = scene.axis;
+    angle = scene.angle;
+    z0 = scene.z0;
     return true;
 }
-
-
-
-// bool Weld_search::filterGroundFace(const std::string& input_path,
-//                                    const std::string& output_path,
-//                                    Eigen::Vector3f& axis,
-//                                    float& angle,
-//                                    float& z0)
-// {
-//     // ========== 1. 加载点云 ==========
-//     if (pcl::io::loadPCDFile(input_path, g_cloud) == -1)
-//     {
-//         qDebug() << "点云加载失败!";
-//         return false;
-//     }
-//     if (g_cloud.empty())
-//     {
-//         qDebug() << "点云为空!";
-//         return false;
-//     }
-
-//     // ========== 2. RANSAC 拟合底板平面 ==========
-//     pcl::ModelCoefficients::Ptr coefficients(new pcl::ModelCoefficients);
-//     pcl::PointIndices::Ptr inliers(new pcl::PointIndices);
-//     pcl::SACSegmentation<pcl::PointXYZ> seg;
-
-//     seg.setOptimizeCoefficients(true);
-//     seg.setModelType(pcl::SACMODEL_PLANE);
-//     seg.setMethodType(pcl::SAC_RANSAC);
-//     seg.setDistanceThreshold(1);   // 0.5mm 点云，阈值取 1 倍点间距
-//     seg.setMaxIterations(1000);
-//     seg.setInputCloud(g_cloud.makeShared());
-//     seg.segment(*inliers, *coefficients);
-
-//     if (inliers->indices.empty()) {
-//         qDebug() << "未能拟合出平面模型";
-//         return false;
-//     }
-
-//     // ========== 3. 计算旋转，使底板法线对齐 Z 轴 ==========
-//     Eigen::Vector3f normal(
-//         coefficients->values[0],
-//         coefficients->values[1],
-//         coefficients->values[2]);
-//     normal.normalize();
-
-//     Eigen::Vector3f target(0.0f, 0.0f, 1.0f);
-//     axis = normal.cross(target);
-//     angle = acos(normal.dot(target));
-
-//     Eigen::Matrix4f transform = Eigen::Matrix4f::Identity();
-
-//     if (axis.norm() < 1e-6) {
-//         if (normal.dot(target) > 0) {
-//             qDebug() << "底板已经是水平状态，无需旋转";
-//         } else {
-//             qDebug() << "法向量指向下方，旋转180度";
-//             Eigen::AngleAxisf rotation(M_PI, Eigen::Vector3f::UnitX());
-//             transform.block<3, 3>(0, 0) = rotation.matrix();
-//         }
-//     } else {
-//         axis.normalize();
-//         Eigen::AngleAxisf rotation(angle, axis);
-//         transform.block<3, 3>(0, 0) = rotation.matrix();
-//     }
-
-//     // ========== 4. 应用变换 ==========
-//     pcl::transformPointCloud(g_cloud, g_cloud, transform);
-
-//     // ========== 5. 重新拟合，获取变换后平面高度 ==========
-//     pcl::ModelCoefficients::Ptr new_coeff(new pcl::ModelCoefficients);
-//     pcl::PointIndices::Ptr new_inliers(new pcl::PointIndices);
-//     seg.setInputCloud(g_cloud.makeShared());
-//     seg.segment(*new_inliers, *new_coeff);
-
-//     if (new_inliers->indices.empty()) {
-//         qDebug() << "变换后平面拟合失败";
-//         return false;
-//     }
-
-//     // 用所有内点的 z 均值作为平面高度，比取单点更稳
-//     double z_sum = 0.0;
-//     for (int i : new_inliers->indices)
-//         z_sum += g_cloud.points[i].z;
-//     z0 = static_cast<float>(z_sum / new_inliers->indices.size());
-
-//     // 保留底板上方一定高度的点（原 -10 太大，0.5mm 点云改小）
-//     // 按焊缝实际高度调整，这里保守取 2.0mm
-//     float plane_height = z0 - 10.0f;
-
-
-//     // ========== 6. PassThrough 提取底板以上区域 ==========
-//     pcl::PassThrough<pcl::PointXYZ> pass;
-//     pass.setInputCloud(g_cloud.makeShared());
-//     pass.setFilterFieldName("z");
-//     pass.setFilterLimits(0,plane_height); // 取平面之上
-//     pass.setFilterLimitsNegative(false);
-//     pass.filter(g_cloud_out);
-
-//     if (g_cloud_out.empty()) {
-//         qDebug() << "PassThrough 后点云为空，检查 plane_height";
-//         return false;
-//     }
-
-//     // ========== 7. 去噪（关键修改：不用 SOR，改用半径滤波，避免删角点）==========
-//     // 原 SOR MeanK=100 / Stddev=1.0 在 0.5mm 点云上会把角点当离群点删掉
-//     pcl::RadiusOutlierRemoval<pcl::PointXYZ> ror;
-//     ror.setInputCloud(g_cloud_out.makeShared());
-//     ror.setRadiusSearch(2);        // 约 1.6 倍点间距
-//     ror.setMinNeighborsInRadius(3);  // 至少 3 个邻居
-//     ror.filter(g_cloud_out);
-
-//     if (g_cloud_out.empty()) {
-//         qDebug() << "去噪后点云为空";
-//         return false;
-//     }
-
-//     // ========== 8. 法线估计（关键修改：K 从 20 降到 8）==========
-//     pcl::NormalEstimation<pcl::PointXYZ, pcl::Normal> normal_est;
-//     pcl::search::KdTree<pcl::PointXYZ>::Ptr tree(new pcl::search::KdTree<pcl::PointXYZ>);
-//     pcl::PointCloud<pcl::Normal> normals;
-
-//     normal_est.setInputCloud(g_cloud_out.makeShared());
-//     normal_est.setSearchMethod(tree);
-//     normal_est.setKSearch(8);   // 邻居半径约 0.8mm，角点处不跨边
-//     normal_est.compute(normals);
-
-//     if (normals.empty()) {
-//         qDebug() << "法线计算失败，请检查点云数据!";
-//         return false;
-//     }
-
-//     // ========== 9. 边界估计（关键修改：K=10, 角度=120°）==========
-//     pcl::PointCloud<pcl::Boundary> boundaries;
-//     pcl::BoundaryEstimation<pcl::PointXYZ, pcl::Normal, pcl::Boundary> boundary_est;
-
-//     boundary_est.setInputCloud(g_cloud_out.makeShared());
-//     boundary_est.setInputNormals(normals.makeShared());
-//     boundary_est.setSearchMethod(tree);
-//     boundary_est.setKSearch(20);                       // 邻居半径约 0.9mm
-//     boundary_est.setAngleThreshold(2.0 * M_PI / 3.0);  // 120°，只保留真边界
-//     boundary_est.compute(boundaries);
-
-//     if (boundaries.empty()) {
-//         qDebug() << "边界估计失败";
-//         return false;
-//     }
-
-//     // ========== 10. 提取边界点 ==========
-//     // 保留去噪后的完整点云，供后续可能使用
-//     pcl::PointCloud<pcl::PointXYZ>::Ptr cloud_denoised(new pcl::PointCloud<pcl::PointXYZ>(g_cloud_out));
-
-//     g_cloud_out.clear();
-//     int boundary_count = 0;
-//     for (size_t i = 0; i < boundaries.size(); ++i) {
-//         if (boundaries[i].boundary_point > 0) {
-//             g_cloud_out.push_back(cloud_denoised->points[i]);
-//             boundary_count++;
-//         }
-//     }
-
-//     qDebug() << "边界点数:" << boundary_count
-//              << "/" << cloud_denoised->size()
-//              << " 占比:" << (100.0 * boundary_count / cloud_denoised->size()) << "%";
-
-//     if (g_cloud_out.empty()) {
-//         qDebug() << "未检测到边界点，请调整 angleThreshold 或 KSearch!";
-//         return false;
-//     }
-
-//     // ========== 11. 保存 ==========
-//     pcl::io::savePCDFile(output_path, g_cloud_out);
-//     qDebug() << "焊缝边界已保存到:" << QString::fromStdString(output_path);
-
-//     return true;
-// }
-
 
 void Weld_search::process_welding_system(
     const std::string& input_file,
@@ -4378,8 +4134,7 @@ void Weld_search::process_welding_system(
             input_seams = system.load_from_json(input_file);
         } catch (const std::exception& e) {
             std::cerr << "错误: " << e.what() << std::endl;
-            std::cout << "使用示例数据...\n";
-            input_seams = create_sample_data();
+            return; // 现场输入损坏时禁止生成示例轨迹
         }
     } else {
         input_seams = create_sample_data();
@@ -4454,6 +4209,12 @@ void Weld_search::process_welding_system(
     // std::cout << "\n";
 
     // 9. 导出JSON
+    std::error_code directoryError;
+    std::filesystem::create_directories(output_dir, directoryError);
+    if (directoryError) {
+        qWarning() << "路径输出目录创建失败";
+        return;
+    }
     // std::cout << "[6/6] 导出结果到目录: " << output_dir << "\n";
     system.export_grouped_seams(result, output_dir);
     system.export_welding_path(result, output_dir);

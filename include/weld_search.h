@@ -45,7 +45,17 @@ struct Line2D {
     }
 };
 
+// 0 表示旧版无拓扑信息。side 为相对肋板方向的两侧，0 表示仅观测到单边。
+struct RibTag {
+    int id = 0;
+    int side = 0;
+    bool review = false;
+    double rootCoverage = 0;
+};
+
 struct WeldSeam2D {
+    RibTag rib;
+    std::vector<Point2D> joints; // 实际相邻的 T / L 节点，排除投影交叉和孔边
     Line2D line;
     Point2D start;
     Point2D end;
@@ -71,6 +81,7 @@ struct WeldSeam3D {
     int end_stye=0;
     double length;
     int original_index = -1;
+    RibTag rib;
 
     double pointDistance_start(const pcl::PointXYZ& p) const {
         return std::sqrt((p.x-start.x)*(p.x-start.x)+(p.y-start.y)*(p.y-start.y)+(p.z-start.z)*(p.z-start.z));
@@ -81,6 +92,7 @@ struct WeldSeam3D {
 };
 
 struct WeldLSeam3D {
+    bool review = false;
     pcl::PointXYZ start;
     pcl::PointXYZ end;
     double angle;
@@ -286,6 +298,9 @@ public:
     void setArcOutlierRatio(double ratio);
     void setArcAngleTolerance(double tolerance);
     void setArcMinContinuous(int min_pts);
+
+    // 仅提取结构边候选。拓扑分析完成后再生成焊缝区间。
+    std::vector<WeldSeam2D> extractLineCandidates(const std::vector<Point2D>& points);
 
     // 主要提取函数
     std::tuple<std::vector<WeldSeam2D>, std::vector<WeldArc2D>> extractAllWeldSeamsAndArcs(

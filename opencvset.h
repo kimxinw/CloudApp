@@ -82,6 +82,8 @@ private:
 };
 
 
+namespace rib { struct Scene; }
+
 class OpenCVSet : public QMainWindow
 {
     Q_OBJECT
@@ -230,6 +232,9 @@ private:
     bool m_mergeButtonWasEnabled = true;
     QString m_lastReconstructionOutputDirectory;
     QString m_currentCloudPath;
+    enum class CloudStage { Restored, Raw, Platform, Boundary };
+    CloudStage m_cloudStage = CloudStage::Restored;
+    bool loadFilteredScene(rib::Scene& scene);
     // 性能统计
     QElapsedTimer m_captureTimer;
     QList<qint64> m_captureTimes;                   // 记录每次采集耗时

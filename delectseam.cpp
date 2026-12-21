@@ -12,6 +12,7 @@
 namespace {
 constexpr int TaskIndexRole = Qt::UserRole;
 constexpr int TaskTypeRole = Qt::UserRole + 1;
+constexpr int ReviewRole = Qt::UserRole + 2;
 constexpr double FlatSeamHitDistance = 12.0;
 constexpr double VerticalSeamHitDistance = 14.0;
 }
@@ -43,7 +44,7 @@ DelectSeam::~DelectSeam()
     delete ui;
 }
 
-void DelectSeam::setSeamItems(const QStringList &items)
+void DelectSeam::setSeamItems(const QStringList &items, const QVector<int>& review)
 {
     const QSignalBlocker blocker(ui->seam_list);
     ui->seam_list->clear();
@@ -54,7 +55,10 @@ void DelectSeam::setSeamItems(const QStringList &items)
         item->setData(TaskIndexRole, index);
         item->setData(TaskTypeRole, static_cast<int>(TaskType::FlatSeam));
         item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
-        item->setCheckState(Qt::Checked);
+        const bool pending = review.contains(index);
+        item->setData(ReviewRole, pending);
+        if (pending) item->setForeground(QColor(172, 82, 0));
+        item->setCheckState(pending ? Qt::Unchecked : Qt::Checked);
     }
 
     refreshPreview();
@@ -70,7 +74,7 @@ void DelectSeam::setSeamHitLines(const QVector<QLineF> &lines)
     refreshPreview();
 }
 
-void DelectSeam::setVerticalSeamItems(const QStringList &items)
+void DelectSeam::setVerticalSeamItems(const QStringList &items, const QVector<int>& review)
 {
     const QSignalBlocker blocker(ui->seam_list);
 
@@ -87,7 +91,10 @@ void DelectSeam::setVerticalSeamItems(const QStringList &items)
         item->setData(TaskIndexRole, index);
         item->setData(TaskTypeRole, static_cast<int>(TaskType::VerticalSeam));
         item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
-        item->setCheckState(Qt::Checked);
+        const bool pending = review.contains(index);
+        item->setData(ReviewRole, pending);
+        if (pending) item->setForeground(QColor(172, 82, 0));
+        item->setCheckState(pending ? Qt::Unchecked : Qt::Checked);
     }
 
     setSeamSelectionVisible(ui->seam_list->count() > 0);
@@ -288,7 +295,9 @@ void DelectSeam::refreshPreview()
         }
         const bool selected = item->checkState() == Qt::Checked;
 
-        QPen linePen(selected ? QColor(0, 190, 0) : QColor(150, 150, 150));
+        const bool review = item->data(ReviewRole).toBool();
+        QPen linePen(selected ? QColor(0, 190, 0) :
+                     review ? QColor(222, 134, 33) : QColor(150, 150, 150));
         linePen.setWidth(7);
         linePen.setCapStyle(Qt::RoundCap);
         painter.setPen(linePen);
@@ -310,7 +319,8 @@ void DelectSeam::refreshPreview()
         const bool selected = item->checkState() == Qt::Checked;
         const QPointF center = verticalSeamHitPoints_[index];
         const QColor markerColor = selected ? QColor(180, 0, 210)
-                                            : QColor(150, 150, 150);
+                                            : item->data(ReviewRole).toBool()
+                                                ? QColor(222, 134, 33) : QColor(150, 150, 150);
 
         painter.setPen(QPen(Qt::white, 3));
         painter.setBrush(markerColor);

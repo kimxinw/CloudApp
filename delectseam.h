@@ -21,9 +21,9 @@ public:
     explicit DelectSeam(QWidget *parent = nullptr);
     ~DelectSeam();
 
-    void setSeamItems(const QStringList &items);
+    void setSeamItems(const QStringList &items, const QVector<int>& review = {});
     void setSeamHitLines(const QVector<QLineF> &lines);
-    void setVerticalSeamItems(const QStringList &items);
+    void setVerticalSeamItems(const QStringList &items, const QVector<int>& review = {});
     void setVerticalSeamHitPoints(const QVector<QPointF> &points);
     QVector<int> selectedSeamIndices() const;
     QVector<int> selectedVerticalSeamIndices() const;

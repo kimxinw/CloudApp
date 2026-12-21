@@ -34,6 +34,8 @@ SOURCES += \
     src/importreconstructiondialog.cpp \
     src/imagewriter.cpp \
     src/pointcloudreconstructionservice.cpp \
+    src/rib_scene.cpp \
+    src/rib_topology.cpp \
     src/weld_search.cpp
 
 HEADERS += \
@@ -46,6 +48,7 @@ HEADERS += \
     include/importreconstructiondialog.h \
     include/pointcloudreconstructionservice.h \
     include/reconstructionrequest.h \
+    include/rib_topology.h \
     include/weld_search.h \
     include/weld_search_global.h
 
