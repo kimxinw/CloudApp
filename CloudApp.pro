@@ -35,6 +35,7 @@ SOURCES += \
     src/imagewriter.cpp \
     src/pointcloudreconstructionservice.cpp \
     src/rib_scene.cpp \
+    src/rib_arcs.cpp \
     src/rib_topology.cpp \
     src/weld_search.cpp
 

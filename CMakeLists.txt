@@ -103,7 +103,7 @@ target_link_libraries(SeamCheck PRIVATE Qt6::Core ${PCL_LIBRARIES}
     VTK::GUISupportQt VTK::RenderingOpenGL2 VTK::InteractionStyle)
 
 # 三维预处理与拓扑模块只编译一次，界面和离线检查使用相同实现。
-add_library(RibGeometry STATIC src/rib_scene.cpp src/rib_topology.cpp include/rib_topology.h)
+add_library(RibGeometry STATIC src/rib_scene.cpp src/rib_arcs.cpp src/rib_topology.cpp include/rib_topology.h)
 target_compile_features(RibGeometry PUBLIC cxx_std_17)
 target_compile_definitions(RibGeometry PUBLIC WELD_SEARCH_STATIC)
 target_compile_options(RibGeometry PRIVATE /arch:AVX /utf-8 /bigobj)

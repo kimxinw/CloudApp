@@ -174,6 +174,8 @@ struct Arc2D {
 };
 
 struct WeldArc2D {
+    RibTag rib;
+    std::vector<Arc2D> rootArcs; // 根部复拟合结果，按展开角度排序，缺口两侧独立规划
     Arc2D arc;
     Point2D start;
     Point2D middle;

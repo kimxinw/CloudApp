@@ -379,6 +379,12 @@ Result extract(const Scene& scene, const Policy& cfg)
     fitter.setMaxIterations(cfg.iterations);
     fitter.setMinPointsToFit(cfg.minSamples);
     fitter.setMaxGapThreshold(cfg.gap);
-    return build(scene,fitter.extractLineCandidates(points),cfg);
+    auto lines = fitter.extractLineCandidates(points);
+    // 拟合圆弧时仍使用全部边界，直线模型仅用作相切约束，不提前扣除点。
+    auto arcs = fitArcs(scene,lines,cfg);
+    auto result = build(scene,std::move(lines),cfg);
+    result.arcs = std::move(arcs);
+    profileArcs(scene,result,cfg);
+    return result;
 }
 }

@@ -4,6 +4,7 @@
 #include <QDialog>
 #include <QLineF>
 #include <QPixmap>
+#include <QPolygonF>
 #include <QStringList>
 #include <QVector>
 
@@ -22,6 +23,7 @@ public:
     ~DelectSeam();
 
     void setSeamItems(const QStringList &items, const QVector<int>& review = {});
+    void setArcHitCurves(const QVector<QPolygonF>& curves, const QVector<QVector<QPolygonF>>& paths);
     void setSeamHitLines(const QVector<QLineF> &lines);
     void setVerticalSeamItems(const QStringList &items, const QVector<int>& review = {});
     void setVerticalSeamHitPoints(const QVector<QPointF> &points);
@@ -51,6 +53,8 @@ private:
 
     Ui::DelectSeam *ui;
     QVector<QLineF> seamHitLines_;
+    QVector<QPolygonF> arcHitCurves_;
+    QVector<QVector<QPolygonF>> arcPaths_;
     QVector<QPointF> verticalSeamHitPoints_;
     QPixmap originalPixmap_;
 };

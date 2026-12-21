@@ -5,6 +5,7 @@
 #include "pointcloudreconstructionservice.h"
 #include <QMessageBox>
 #include <QDir>
+#include <QSaveFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QScrollBar>
@@ -2313,16 +2314,8 @@ void drawArcOnImage(cv::Mat& image, const Arc2D& arc,
     double start = arc.start_angle;
     double end = arc.end_angle;
 
-    // 对于优弧，可能需要反向绘制
-    // if (arc.isMajorArc()) {
-    //     // 绘制优弧时，确保绘制较长的那段
-    //     if (!arc.is_clockwise) {
-    //         if (end < start) end += 2 * M_PI;
-    //     } else {
-    //         if (end > start) end -= 2 * M_PI;
-    //     }
-    // }
-
+    // 使用有向扫角，跨零点和优弧使用同一插值规则。
+    end=start+(arc.is_clockwise?-1:1)*arc.getArcLength()/arc.radius;
     double step = (end - start) / num_points;
 
     std::vector<cv::Point> points;
@@ -2355,7 +2348,7 @@ void drawDiamond(cv::Mat& image, cv::Point center, int size,
 cv::Point calculateTextPositionForArc(const WeldArc2D& arc,
                                       std::function<cv::Point(double, double)> transform) {
     // 使用圆弧中点角度
-    double mid_angle = (arc.arc.start_angle + arc.arc.end_angle) / 2;
+    double mid_angle = std::atan2(arc.middle.y-arc.arc.cy,arc.middle.x-arc.arc.cx);
     // 沿半径向外偏移30%
     double text_radius = arc.arc.radius * 1.3;
     double x = arc.arc.cx + text_radius * std::cos(mid_angle);
@@ -2469,7 +2462,9 @@ void visualizeWeldSeamsAndArcs(const std::vector<Point2D>& points,
                                const std::vector<WeldArc2D>& arcs,
                                QVector<QLineF>* seam_hit_lines = nullptr,
                                const std::vector<Point2D>* vertical_seam_points = nullptr,
-                               QVector<QPointF>* vertical_seam_hit_points = nullptr) {
+                               QVector<QPointF>* vertical_seam_hit_points = nullptr,
+                               QVector<QPolygonF>* arc_curves = nullptr,
+                               QVector<QVector<QPolygonF>>* arc_paths = nullptr) {
     if (points.empty()) {
         qDebug() << "点云为空，无法可视化";
         return;
@@ -2637,6 +2632,29 @@ void visualizeWeldSeamsAndArcs(const std::vector<Point2D>& points,
 
         // 绘制圆弧（通过采样点）
         drawArcOnImage(image, arc.arc, transform, color, 3);
+        if (arc_curves) {
+            QPolygonF curve;
+            for (int k=0;k<=200;++k) {
+                const auto p=arc.arc.getPointAtAngle(arc.arc.start_angle+
+                    (arc.arc.is_clockwise?-1:1)*arc.length/arc.radius()*k/200.);
+                const auto pt=transform(p.x,p.y);
+                curve << QPointF(pt.x,pt.y);
+            }
+            arc_curves->append(curve);
+        }
+        if (arc_paths) {
+            QVector<QPolygonF> paths;
+            for (const auto& span:arc.rootArcs) {
+                QPolygonF curve;
+                for (int k=0;k<=100;++k) {
+                    auto p=span.getPointAtAngle(span.start_angle+(span.end_angle-span.start_angle)*k/100.);
+                    auto pt=transform(p.x,p.y);
+                    curve << QPointF(pt.x,pt.y);
+                }
+                paths.append(curve);
+            }
+            arc_paths->append(paths);
+        }
 
         // 绘制圆心（蓝色小圆点）
         cv::circle(image, center_pt, 5, cv::Scalar(255, 0, 0), -1);
@@ -2671,7 +2689,6 @@ void visualizeWeldSeamsAndArcs(const std::vector<Point2D>& points,
     cv::imwrite("weld_seams_and_arcs_result.png", image);
     qDebug() << "可视化结果已保存到 weld_seams_and_arcs_result.png";
 
-    cv::waitKey(0);
 }
 
 // 已有的可视化函数（向后兼容）
@@ -4238,207 +4255,114 @@ void OpenCVSet::on_pushButton_5_clicked()
 //生成圆弧
 void OpenCVSet::on_pushButton_7_clicked()
 {
-    QString path = QDir::currentPath();
     rib::Scene scene;
     if (!loadFilteredScene(scene)) return;
-    const auto& cloud = scene.boundary;
-    // 功能1: 提取直线和圆弧
-    auto [seams, arcs] = WeldSeamExtractor::extractSeamsAndArcs(
-        cloud,
-        2.0,    // distance_threshold
-        150,    // min_inliers
-        200,    // max_iterations
-        50,     // min_points_to_fit
-        5.0,    // max_gap
-        1.0,    // arc_dist_threshold
-        150,    // min_arc_inliers
-        100.0,   // arc_min_radius
-        200.0,   // arc_max_radius
-        0.35,   // arc_outlier_ratio
-        0.01,   // arc_angle_tolerance
-        10       // arc_min_continuous
-        );
-    seams.clear();
-    std::vector<Point2D> points_2d;
-    for (const auto& point : cloud.points) {
-        // 根据你的投影平面选择坐标
-        // 如果是投影到XY平面（Z=0）
-        points_2d.emplace_back(point.x, point.y);
-    }
-    qDebug() << "共检测到" << seams.size() << "条直焊缝";
-    qDebug() <<"检测到"<<arcs.size()<<"条圆弧";
-
-
-    std::vector<std::vector<pcl::PointXYZ>> arc_clouds;
-
-    // ===== 第一次调用：正常顺时针排序 =====
-    auto result3d = WeldSeamExtractor::convertAndGroupTo3D(
-        seams, arcs, points_2d, z0, axis, angle,
-        20.0, 10.0, 20.0, 20.0, &arc_clouds, 30,
-        true);   // do_clockwise_sort = true
-
-    // 保存第一次的立焊缝
-    auto saved_vertical_seams = result3d.vertical_seams;
-
-    visualizeWeldSeamsAndArcs(points_2d, seams, arcs);
-
-    QString pic_path = path + "/weld_seams_and_arcs_result.png";
-
-    DelectSeam ds;
-    ds.show();
-label:
-    ds.addpic(pic_path);
-    int result = ds.exec();
-
-
-    if (result / 10000 == 1) {
-        if (result % 10000 >= seams.size()) {
-            QMessageBox::information(&ds, "提示", "未检测到该焊缝，请检查数据", QMessageBox::Ok);
-            goto label;
-        } else {
-            seams.erase(seams.begin() + result % 10000);
-            arc_clouds.clear();
-            // ===== 重新调用：跳过顺时针排序，保持起终点方向 =====
-            result3d = WeldSeamExtractor::convertAndGroupTo3D(
-                seams, arcs, points_2d, z0, axis, angle,
-                20.0, 10.0, 20.0, 20.0, &arc_clouds, 30,
-                false);
-            result3d.vertical_seams = saved_vertical_seams;  // 恢复立焊缝
-            visualizeWeldSeamsAndArcs(points_2d, seams, arcs);
-            goto label;
-        }
-    } else if (result / 20000 == 1) {
-        if (result % 20000 >= arcs.size()) {
-            QMessageBox::information(&ds, "提示", "未检测到该焊缝，请检查数据", QMessageBox::Ok);
-            goto label;
-        } else {
-            arcs.erase(arcs.begin() + result % 20000);
-            arc_clouds.clear();
-            result3d = WeldSeamExtractor::convertAndGroupTo3D(
-                seams, arcs, points_2d, z0, axis, angle,
-                20.0, 10.0, 20.0, 20.0, &arc_clouds, 30,
-                false);
-            result3d.vertical_seams = saved_vertical_seams;  // 恢复立焊缝
-            visualizeWeldSeamsAndArcs(points_2d, seams, arcs);
-            goto label;
-        }
-    }
-
-    //平焊缝手眼转换
-    for(int i=0;i<result3d.grouped_seams.size();i++)
-    {
-        for(int j=0;j<result3d.grouped_seams[i].size();j++)
-        {
-            cv::Point3f p_in(result3d.grouped_seams[i][j].start.x,result3d.grouped_seams[i][j].start.y,result3d.grouped_seams[i][j].start.z);
-            qDebug()<<p_in.x<<","<<p_in.y<<","<<p_in.z;
-            cv::Point3f p_out;
-            calibrator->transformCameraToBase("./handtoeye.yaml",p_in,p_out);
-            qDebug()<<p_out.x<<","<<p_out.y<<","<<p_out.z;
-
-            cv::Point3f p_in2(result3d.grouped_seams[i][j].end.x,result3d.grouped_seams[i][j].end.y,result3d.grouped_seams[i][j].end.z);
-            qDebug()<<p_in2.x<<","<<p_in2.y<<","<<p_in2.z;
-            cv::Point3f p_out2;
-            calibrator->transformCameraToBase("./handtoeye.yaml",p_in2,p_out2);
-            qDebug()<<p_out2.x<<","<<p_out2.y<<","<<p_out2.z;
-
-            result3d.grouped_seams[i][j].start.x=p_out.x;
-            result3d.grouped_seams[i][j].start.y=p_out.y;
-            result3d.grouped_seams[i][j].start.z=p_out.z;
-            result3d.grouped_seams[i][j].end.x=p_out2.x;
-            result3d.grouped_seams[i][j].end.y=p_out2.y;
-            result3d.grouped_seams[i][j].end.z=p_out2.z;
-        }
-    }
-
-    //立焊缝手眼转换
-    for(int i=0;i<result3d.vertical_seams.size();i++)
-    {
-        cv::Point3f p_in(result3d.vertical_seams[i].start.x,result3d.vertical_seams[i].start.y,result3d.vertical_seams[i].start.z);
-        cv::Point3f p_out;
-        calibrator->transformCameraToBase("./handtoeye.yaml",p_in,p_out);
-        cv::Point3f p_in2(result3d.vertical_seams[i].end.x,result3d.vertical_seams[i].end.y,result3d.vertical_seams[i].end.z);
-        cv::Point3f p_out2;
-        calibrator->transformCameraToBase("./handtoeye.yaml",p_in2,p_out2);
-        result3d.vertical_seams[i].start.x=p_out.x;
-        result3d.vertical_seams[i].start.y=p_out.y;
-        result3d.vertical_seams[i].start.z=p_out.z;
-        result3d.vertical_seams[i].end.x=p_out2.x;
-        result3d.vertical_seams[i].end.y=p_out2.y;
-        result3d.vertical_seams[i].end.z=p_out2.z;
-    }
-
-
-    // 功能3: 生成JSON文件
-    bool success = WeldSeamExtractor::generateJSON(
-        result3d.grouped_seams,
-        result3d.grouped_seams_with_arc,
-        result3d.grouped_arcs,
-        result3d.vertical_seams,
-        "weld_seams_output.json",
-        WeldType::FILLET,
-        WeldPosition::FLAT,
-        1.0
-        );
-
-    if (success) {
-        addlog("JSON文件生成成功!");
-    } else {
-        addlog("JSON文件生成失败!");
+    if (scene.aligned.empty()) {
+        addlog("旧版边界没有根部高度，请重新执行平台过滤和底板过滤后生成圆弧");
         return;
     }
-    weldSearch->process_welding_system("weld_seams_output.json","./weldseam");
-
-
-    //焊缝展示
-    QString cloudPath2 = m_currentCloudPath.isEmpty()
-        ? path + "/cloud.pcd"
-        : m_currentCloudPath;
-    pcl::PointCloud<pcl::PointXYZ> cloud2;
-    if (pcl::io::loadPCDFile(cloudPath2.toLocal8Bit().toStdString(), cloud2) == -1)
-    {
-        QMessageBox::warning(this, "警告", "点云加载失败!");
+    auto result=rib::extract(scene);
+    if (!rib::saveGraph("rib_topology.json",result))
+        addlog("圆弧拓扑记录保存失败");
+    if (result.arcs.empty()) {
+        QMessageBox::information(this,"圆弧焊缝","未找到具有连续曲率的圆弧轮廓");
         return;
     }
-    if (cloud2.empty())
-    {
-        QMessageBox::warning(this, "警告", "点云为空!");
+    std::vector<Point2D> points;
+    points.reserve(scene.boundary.size());
+    for (const auto& p:scene.boundary) points.emplace_back(p.x,p.y);
+    QVector<QPolygonF> curves;
+    QVector<QVector<QPolygonF>> paths;
+    visualizeWeldSeamsAndArcs(points,{},result.arcs,nullptr,nullptr,nullptr,&curves,&paths);
+    QStringList labels;
+    QVector<int> review;
+    for (int i=0;i<int(result.arcs.size());++i) {
+        const auto& a=result.arcs[i];
+        if (a.rib.review) review.push_back(i);
+        labels.append(QString("%1A%2  R%3 mm  %4°  根部 %5%  %6 段%7")
+            .arg(a.rib.review?"[待复核] ":"").arg(i+1).arg(a.radius(),0,'f',1)
+            .arg(a.length/a.radius()*180/M_PI,0,'f',1).arg(qRound(100*a.rib.rootCoverage))
+            .arg(a.rootArcs.size()).arg(a.rib.side<0?"  内侧":a.rib.side>0?"  外侧":""));
+    }
+    addlog(QString("提取圆弧 %1 条，其中 %2 条待复核。结构轮廓及根部缺口已记录在拓扑中。")
+           .arg(labels.size()).arg(review.size()));
+    DelectSeam dialog(this);
+    dialog.addpic(QDir::current().filePath("weld_seams_and_arcs_result.png"));
+    dialog.setSeamItems(labels,review);
+    dialog.setArcHitCurves(curves,paths);
+    dialog.setArcDeletionVisible(false);
+    if (dialog.exec()!=QDialog::Accepted) return;
+    auto selection=dialog.selectedSeamIndices();
+    auto plan=rib::arcPath(result,std::vector<int>(selection.begin(),selection.end()));
+    if (plan["path"].empty()) {
+        QMessageBox::information(this,"圆弧焊缝","没有选中具备根部支撑的圆弧区间，未更新路径文件");
         return;
     }
 
-    if (viewer->contains("cloud_display"))  // 检查是否存在指定ID的点云
-    {
-        viewer->removePointCloud("cloud_display");  // 移除旧的
-        viewer->removeAllShapes();
-        qDebug() << "已移除旧点云";
+    // 先在相机坐标系绘制曲线。独立保存三点圆弧，绝不将弦线交给现有直线执行器。
+    const auto rotation=Eigen::AngleAxisf(-scene.angle,scene.axis.normalized()).toRotationMatrix();
+    // 之前可能显示的是展平后的边界，重新加载同一场景的相机坐标平台云用于叠加。
+    rib::Cloud::Ptr display(new rib::Cloud);
+    if (pcl::io::loadPCDFile("cloud_platform.pcd",*display)<0 || display->empty()) {
+        addlog("平台点云加载失败，未更新圆弧路径");
+        return;
     }
-    viewer->addPointCloud(cloud2.makeShared(),"cloud_display");
-
-    int a=0;
-    for(int i = 0; i < result3d.grouped_seams.size(); i++)
-    {
-        for(int j=0;j<result3d.grouped_seams[i].size();j++)
-        {
-            pcl::PointXYZ start_point(result3d.grouped_seams[i][j].start.x,result3d.grouped_seams[i][j].start.y,result3d.grouped_seams[i][j].start.z);
-            pcl::PointXYZ end_point(result3d.grouped_seams[i][j].end.x,result3d.grouped_seams[i][j].end.y,result3d.grouped_seams[i][j].end.z);
-            viewer->addLine(start_point, end_point, 255.0, 0.0, 0.0, "line_id_"+QString::number(a).toStdString());
-            viewer->setShapeRenderingProperties(pcl::visualization::PCL_VISUALIZER_LINE_WIDTH,5, "line_id_"+QString::number(a).toStdString());
-            a++;
+    viewer->removeAllShapes();
+    if (viewer->contains("cloud_display")) viewer->removePointCloud("cloud_display");
+    viewer->addPointCloud(display,"cloud_display");
+    viewer->resetCamera();
+    int shape=0;
+    for (int i:selection) {
+        const auto& a=result.arcs.at(i);
+        for (const auto& span:a.rootArcs) {
+            auto sample=[&](double t) {
+                Point2D p=span.getPointAtAngle(t);
+                Eigen::Vector3f q=rotation*Eigen::Vector3f(float(p.x),float(p.y),scene.z0);
+                return pcl::PointXYZ(q.x(),q.y(),q.z());
+            };
+            auto last=sample(span.start_angle);
+            int steps=std::max(2,int(std::ceil(span.getArcLength()/5.)));
+            for (int j=1;j<=steps;++j) {
+                auto next=sample(span.start_angle+(span.end_angle-span.start_angle)*j/steps);
+                std::string id="arc_"+std::to_string(shape++);
+                viewer->addLine(last,next,1.,a.rib.review?0.55:0.,0.,id);
+                viewer->setShapeRenderingProperties(pcl::visualization::PCL_VISUALIZER_LINE_WIDTH,3,id);
+                last=next;
+            }
         }
-
     }
-    for(int i = 0; i < result3d.vertical_seams.size(); i++)
-    {
-        viewer->addLine(result3d.vertical_seams[i].start, result3d.vertical_seams[i].end, 255.0, 0.0, 0.0, "line_id_"+QString::number(a).toStdString());
-        viewer->setShapeRenderingProperties(pcl::visualization::PCL_VISUALIZER_LINE_WIDTH,5, "line_id_"+QString::number(a).toStdString());
-        a++;
-    }
-
-    viewer->setPointCloudRenderingProperties(
-        pcl::visualization::PCL_VISUALIZER_POINT_SIZE,
-        1,
-        "cloud_display"  // 这里必须和上面的ID一致
-        );
-
     ui->widget->renderWindow()->Render();
-}
 
+    std::vector<cv::Point3f> camera,base;
+    for (const auto& arc:plan["path"]) {
+        for (auto key:{"start_point","middle_point","end_point","center_point"}) {
+            const auto& p=arc.at(key);
+            camera.emplace_back(p[0].get<float>(),p[1].get<float>(),p[2].get<float>());
+        }
+    }
+    if (calibrator && QFileInfo::exists("handtoeye.yaml") &&
+        calibrator->transformCameraToBase("./handtoeye.yaml",camera,base) &&
+        base.size()==camera.size() && std::all_of(base.begin(),base.end(),[](const cv::Point3f& p){
+            return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
+        })) {
+        size_t i=0;
+        for (auto& arc:plan["path"]) {
+            for (auto key:{"start_point","middle_point","end_point","center_point"}) {
+                const auto& p=base[i++];
+                arc[key]={p.x,p.y,p.z};
+            }
+        }
+        plan["frame"]="robot_base";
+    } else {
+        addlog("缺少有效手眼标定，圆弧路径保留相机坐标，仅供离线复核");
+    }
+    QSaveFile output("weldseam/arc_path.json");
+    const auto content=QByteArray::fromStdString(plan.dump(2));
+    if (!QDir().mkpath("weldseam") || !output.open(QIODevice::WriteOnly) ||
+        output.write(content)!=content.size() || !output.commit()) {
+        addlog("保存圆弧路径失败");
+        return;
+    }
+    addlog(QString("已将 %1 段三点圆弧保存到 weldseam/arc_path.json。直线执行文件未更改。")
+           .arg(plan["path"].size()));
+}

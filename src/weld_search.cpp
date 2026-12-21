@@ -2900,28 +2900,12 @@ void IterativeRANSACLineFitting::determineArcAngles(const std::vector<Point2D>& 
 
     is_clockwise = false;
 
-    if (end_angle - start_angle > M_PI) {
-        std::swap(start_angle, end_angle);
-        if (end_angle < start_angle) end_angle += 2 * M_PI;
-        is_clockwise = true;
-    }
+    // 保留点集实际覆盖的展开角，优弧也按正向采样，避免在半圆处跳到另一侧。
 }
 
 Point2D IterativeRANSACLineFitting::computeArcMiddlePoint(const Arc2D& arc) {
-    double mid_angle;
-    if (!arc.is_clockwise) {
-        mid_angle = arc.start_angle + (arc.end_angle - arc.start_angle) / 2;
-    } else {
-        if (arc.start_angle > arc.end_angle) {
-            mid_angle = arc.start_angle - (arc.start_angle - arc.end_angle) / 2;
-        } else {
-            mid_angle = arc.start_angle + (2 * M_PI - arc.end_angle + arc.start_angle) / 2;
-            if (mid_angle > 2 * M_PI) mid_angle -= 2 * M_PI;
-        }
-    }
-
-    return Point2D(arc.cx + arc.radius * std::cos(mid_angle),
-                   arc.cy + arc.radius * std::sin(mid_angle));
+    double sweep = arc.getArcLength() / arc.radius;
+    return arc.getPointAtAngle(arc.start_angle + (arc.is_clockwise ? -0.5 : 0.5)*sweep);
 }
 
 void IterativeRANSACLineFitting::refineArcParameters(const std::vector<Point2D>& points,
@@ -3294,10 +3278,10 @@ WeldSeamExtractor::ExtractionResult3D WeldSeamExtractor::convertAndGroupTo3D(
 
     // 5. 生成圆弧点云并输出
     if (arc_clouds_out) {
-        arc_clouds_out->resize(arcs.size());
+        arc_clouds_out->assign(arcs.size(), {});
         for (size_t i = 0; i < arcs.size(); i++) {
             for (int idx : arcs[i].inlier_indices) {
-                if (idx < points_2d.size()) {
+                if (idx >= 0 && size_t(idx) < points_2d.size()) {
                     pcl::PointXYZ c(points_2d[idx].x, points_2d[idx].y, z0);
                     (*arc_clouds_out)[i].push_back(c);
                 }
@@ -3564,6 +3548,12 @@ WeldSeamExtractor::ExtractionResult3D WeldSeamExtractor::convertAndGroupTo3D(
 
         result.grouped_seams_with_arc.push_back(group_seams);
         result.grouped_arcs.push_back(group_arcs);
+    }
+    // 独立圆弧没有直线作为遍历起点，单独成组，保持两个分组数组一一对应。
+    for (size_t i = 0; i < arc3d.size(); ++i) {
+        if (visited_arc[i]) continue;
+        result.grouped_seams_with_arc.emplace_back();
+        result.grouped_arcs.push_back({arc3d[i]});
     }
 
     // ================================================================
@@ -3838,6 +3828,8 @@ bool WeldSeamExtractor::generateJSON(
     WeldPosition default_position,
     double default_thickness) {
 
+    // 直线执行协议不支持三点圆弧。拒绝静默丢弧或把弦线交给直线规划器。
+    if (!grouped_arcs.empty() || !grouped_seams_with_arc.empty()) return false;
     std::ofstream file(filename);
     if (!file.is_open()) {
         return false;
@@ -3899,95 +3891,6 @@ bool WeldSeamExtractor::generateJSON(
             file << "\n";
         }
     }
-
-    // // 输出带圆弧的直线焊缝
-    // for (const auto& group : grouped_seams_with_arc) {
-    //     group_id++;
-    //     for (const auto& seam : group) {
-    //         id++;
-    //         Vec3 start(seam.start.x, seam.start.y, seam.start.z);
-    //         Vec3 end(seam.end.x, seam.end.y, seam.end.z);
-    //         Vec3 direction(seam.end.x - seam.start.x, seam.end.y - seam.start.y, seam.end.z - seam.start.z);
-
-    //         double len = std::sqrt(direction.x*direction.x + direction.y*direction.y + direction.z*direction.z);
-    //         if (len > 1e-6) {
-    //             direction.x /= len;
-    //             direction.y /= len;
-    //             direction.z /= len;
-    //         }
-
-    //         double azimuth = std::atan2(direction.y, direction.x) * 180 / M_PI;
-    //         double elevation = std::asin(direction.z) * 180 / M_PI;
-
-    //         file << "    {\n";
-    //         file << "      \"id\": " << id << ",\n";
-    //         file << "      \"group_id\": " << group_id << ",\n";
-    //         file << "      \"start_point\": [" << start.x << ", " << start.y << ", " << start.z << "],\n";
-    //         file << "      \"end_point\": [" << end.x << ", " << end.y << ", " << end.z << "],\n";
-    //         file << "      \"direction\": [" << direction.x << ", " << direction.y << ", " << direction.z << "],\n";
-    //         file << "      \"weld_type\": \"" << weldTypeToString(default_type) << "\",\n";
-    //         file << "      \"weld_position\": \"" << weldPositionToString(default_position) << "\",\n";
-    //         file << "      \"plate_thickness\": " << default_thickness << ",\n";
-    //         file << "      \"is_arc\": false,\n";
-    //         file << "      \"center_point\": [0, 0, 0],\n";
-    //         file << "      \"radius\": 0,\n";
-    //         file << "      \"start_angle\": 0,\n";
-    //         file << "      \"end_angle\": 0,\n";
-    //         file << "      \"azimuth\": " << azimuth << ",\n";
-    //         file << "      \"elevation\": " << elevation << ",\n";
-    //         file << "      \"angle_deg\": 0\n";
-    //         file << "    }";
-    //         if (!(id == getTotalCount(grouped_seams, grouped_seams_with_arc, grouped_arcs, vertical_seams))) {
-    //             file << ",";
-    //         }
-    //         file << "\n";
-    //     }
-    // }
-
-    // // 输出圆弧焊缝
-    // for (const auto& group : grouped_arcs) {
-    //     group_id++;
-    //     for (const auto& arc : group) {
-    //         id++;
-    //         Vec3 start(arc.start.x, arc.start.y, arc.start.z);
-    //         Vec3 end(arc.end.x, arc.end.y, arc.end.z);
-    //         Vec3 center(arc.center.x, arc.center.y, arc.center.z);
-    //         Vec3 direction(arc.end.x - arc.start.x, arc.end.y - arc.start.y, arc.end.z - arc.start.z);
-
-    //         double len = std::sqrt(direction.x*direction.x + direction.y*direction.y + direction.z*direction.z);
-    //         if (len > 1e-6) {
-    //             direction.x /= len;
-    //             direction.y /= len;
-    //             direction.z /= len;
-    //         }
-
-    //         double azimuth = std::atan2(direction.y, direction.x) * 180 / M_PI;
-    //         double elevation = std::asin(direction.z) * 180 / M_PI;
-
-    //         file << "    {\n";
-    //         file << "      \"id\": " << id << ",\n";
-    //         file << "      \"group_id\": " << group_id << ",\n";
-    //         file << "      \"start_point\": [" << start.x << ", " << start.y << ", " << start.z << "],\n";
-    //         file << "      \"end_point\": [" << end.x << ", " << end.y << ", " << end.z << "],\n";
-    //         file << "      \"direction\": [" << direction.x << ", " << direction.y << ", " << direction.z << "],\n";
-    //         file << "      \"weld_type\": \"" << weldTypeToString(default_type) << "\",\n";
-    //         file << "      \"weld_position\": \"" << weldPositionToString(default_position) << "\",\n";
-    //         file << "      \"plate_thickness\": " << default_thickness << ",\n";
-    //         file << "      \"is_arc\": true,\n";
-    //         file << "      \"center_point\": [" << center.x << ", " << center.y << ", " << center.z << "],\n";
-    //         file << "      \"radius\": " << arc.length / (2 * M_PI) << ",\n";
-    //         file << "      \"start_angle\": 0,\n";
-    //         file << "      \"end_angle\": 0,\n";
-    //         file << "      \"azimuth\": " << azimuth << ",\n";
-    //         file << "      \"elevation\": " << elevation << ",\n";
-    //         file << "      \"angle_deg\": 0\n";
-    //         file << "    }";
-    //         if (!(id == getTotalCount(grouped_seams, grouped_seams_with_arc, grouped_arcs, vertical_seams))) {
-    //             file << ",";
-    //         }
-    //         file << "\n";
-    //     }
-    // }
 
     // 输出立焊缝
     for (const auto& seam : vertical_seams) {

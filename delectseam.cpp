@@ -64,6 +64,26 @@ void DelectSeam::setSeamItems(const QStringList &items, const QVector<int>& revi
     refreshPreview();
 }
 
+void DelectSeam::setArcHitCurves(const QVector<QPolygonF>& curves,
+                                 const QVector<QVector<QPolygonF>>& paths)
+{
+    arcHitCurves_=curves;
+    arcPaths_=paths;
+    for (int i=0;i<paths.size();++i) {
+        auto* item=taskItem(TaskType::FlatSeam,i);
+        if (item && paths[i].isEmpty()) {
+            item->setCheckState(Qt::Unchecked);
+            item->setFlags(item->flags() & ~Qt::ItemIsEnabled);
+            item->setText(item->text()+"  仅预览");
+        }
+    }
+    ui->selection_title->setText("选择待导出的圆弧轮廓");
+    ui->selection_hint->setText("橙色轮廓待复核，绿色区间将导出。无有效根部区间的轮廓仅供预览。直线执行文件保持不变。");
+    ui->confirm_button->setText("导出圆弧");
+    ui->label_pic->setCursor(Qt::PointingHandCursor);
+    refreshPreview();
+}
+
 void DelectSeam::setSeamHitLines(const QVector<QLineF> &lines)
 {
     seamHitLines_ = lines;
@@ -169,7 +189,8 @@ void DelectSeam::setAllSeamsChecked(bool checked)
     const QSignalBlocker blocker(ui->seam_list);
     const Qt::CheckState state = checked ? Qt::Checked : Qt::Unchecked;
     for (int row = 0; row < ui->seam_list->count(); ++row) {
-        ui->seam_list->item(row)->setCheckState(state);
+        auto* item=ui->seam_list->item(row);
+        if (item->flags() & Qt::ItemIsEnabled) item->setCheckState(state);
     }
     refreshPreview();
 }
@@ -177,7 +198,7 @@ void DelectSeam::setAllSeamsChecked(bool checked)
 bool DelectSeam::eventFilter(QObject *watched, QEvent *event)
 {
     if (watched == ui->label_pic
-        && (!seamHitLines_.isEmpty() || !verticalSeamHitPoints_.isEmpty()) &&
+        && (!arcHitCurves_.isEmpty() || !seamHitLines_.isEmpty() || !verticalSeamHitPoints_.isEmpty()) &&
         event->type() == QEvent::MouseButtonRelease) {
         auto *mouseEvent = static_cast<QMouseEvent *>(event);
         if (mouseEvent->button() == Qt::LeftButton) {
@@ -210,7 +231,7 @@ double DelectSeam::pointToSegmentDistance(const QPointF &point, const QLineF &li
 void DelectSeam::toggleSeamAt(const QPointF &labelPosition)
 {
     if (originalPixmap_.isNull()
-        || (seamHitLines_.isEmpty() && verticalSeamHitPoints_.isEmpty())) {
+        || (arcHitCurves_.isEmpty() && seamHitLines_.isEmpty() && verticalSeamHitPoints_.isEmpty())) {
         return;
     }
 
@@ -266,6 +287,17 @@ void DelectSeam::toggleSeamAt(const QPointF &labelPosition)
         }
     }
 
+    for (int i=0;i<arcHitCurves_.size();++i) {
+        if (arcPaths_.value(i).isEmpty()) continue;
+        const auto& curve=arcHitCurves_[i];
+        auto project=[&](const QPointF& p) {
+            return QPointF(contentRect.left()+p.x()*scaleX,contentRect.top()+p.y()*scaleY);
+        };
+        for (int k=1;k<curve.size();++k) {
+            double d=pointToSegmentDistance(labelPosition,QLineF(project(curve[k-1]),project(curve[k])));
+            if (d<nearestDistance) { nearestIndex=i; nearestDistance=d; }
+        }
+    }
     if (nearestIndex < 0) {
         return;
     }
@@ -336,6 +368,17 @@ void DelectSeam::refreshPreview()
                          QString("V%1").arg(index + 1));
     }
 
+    for (int i=0;i<arcHitCurves_.size();++i) {
+        const auto* item=taskItem(TaskType::FlatSeam,i);
+        if (!item) continue;
+        QColor color=item->data(ReviewRole).toBool() ? QColor(222,134,33) : QColor(135,135,135);
+        painter.setPen(QPen(color,3));
+        painter.drawPolyline(arcHitCurves_[i]);
+        if (item->checkState()==Qt::Checked) {
+            painter.setPen(QPen(QColor(0,165,70),4));
+            for (const auto& path:arcPaths_.at(i)) painter.drawPolyline(path);
+        }
+    }
     painter.end();
     ui->label_pic->setPixmap(preview);
     ui->label_pic->update();
