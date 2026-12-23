@@ -43,3 +43,7 @@ cloud*.pcd
 *.tmp
 *.log
 *.lic
+
+# 一些开发文档
+重构计划.md
+焊缝提取改进思路.md
