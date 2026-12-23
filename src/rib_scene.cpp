@@ -1,5 +1,6 @@
 #include "rib_topology.h"
 #include <QCryptographicHash>
+#include <set>
 #include <QDir>
 #include <QFile>
 #include <QSaveFile>
@@ -70,6 +71,60 @@ Cloud denoise(const Cloud::ConstPtr& ribs, const Policy& cfg)
     }
     return result;
 }
+}
+
+// 现有机器人程序要求 path 为唯一顶层字段。将本次路径摘要放在选择文件里，
+// 防止只选圆弧、缺测或标定失败后仍加载上一次生成的直线任务。
+static std::string pathDigest(const Json& execution)
+{
+    return QCryptographicHash::hash(QByteArray::fromStdString(execution.dump()),
+                                    QCryptographicHash::Sha256).toHex().toStdString();
+}
+
+bool matchesSelection(const Json& execution,const Json& selection)
+{
+    if (!selection.is_object()) return false;
+    if (selection.contains("robot_path_sha256"))
+        return selection.at("robot_path_sha256")==pathDigest(execution);
+    return selection.contains("selection_id") && selection.at("selection_id").is_string() &&
+        !selection.at("selection_id").get<std::string>().empty() && execution.contains("selection_id") &&
+        selection.at("selection_id")==execution.at("selection_id");
+}
+
+bool formatRobotPath(Json& execution,Json& selection,const std::vector<int>& seamIds)
+{
+    if (!execution.contains("path") || !execution.at("path").is_array() || seamIds.empty() ||
+        execution.at("path").size()!=seamIds.size()) return false;
+    Json path=Json::array(),mapping=Json::array();
+    std::set<int> remaining(seamIds.begin(),seamIds.end());
+    for (const auto& step:execution.at("path")) {
+        if (!step.contains("seam_id") || !step.at("seam_id").is_number_integer()) return false;
+        const int id=step.at("seam_id");
+        if (id<1 || !remaining.erase(id)) return false;
+        Json data={{"seam_id",id}};
+        for (const char* key:{"start_point","end_point","direction","weld_position","angle_deg","start_angle","end_angle"}) {
+            if (!step.contains(key)) return false;
+            const auto& values=step.at(key);
+            const std::string field=key;
+            const bool vector=field=="start_point" || field=="end_point" || field=="direction";
+            if (!values.is_array() || values.size()!=(vector?3:1)) return false;
+            for (const auto& v:values) if (!v.is_number() || !std::isfinite(v.get<double>())) return false;
+            data[key]=values;
+        }
+        for (const char* key:{"weld_position","start_angle","end_angle"})
+            if (data[key][0]!=0 && data[key][0]!=1) return false;
+        path.push_back(std::move(data));
+        mapping.push_back({{"seam_id",id},{"display_id",id}});
+    }
+    execution={{"path",std::move(path)}};
+    selection["robot_seams"]=std::move(mapping);
+    selection["robot_path_sha256"]=pathDigest(execution);
+    return true;
+}
+
+bool savePlan(const QString& path,const Json& plan)
+{
+    return saveJson(path,plan);
 }
 
 bool saveGraph(const QString& path, const Result& result)

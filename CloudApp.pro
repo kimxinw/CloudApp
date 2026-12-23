@@ -36,6 +36,10 @@ SOURCES += \
     src/pointcloudreconstructionservice.cpp \
     src/rib_scene.cpp \
     src/rib_arcs.cpp \
+    src/arc_projection.cpp \
+    src/rib_continuity.cpp \
+    src/rib_jobs.cpp \
+    src/rib_alignment.cpp \
     src/rib_topology.cpp \
     src/weld_search.cpp
 

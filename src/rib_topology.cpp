@@ -1,5 +1,4 @@
 #include "rib_topology.h"
-#include <array>
 
 namespace rib {
 namespace {
@@ -20,8 +19,6 @@ struct Track {
     int mate = -1;
     std::vector<Interval> exclusions;
     std::vector<double> cuts;
-    std::vector<unsigned char> layers;
-    double bin = 0;
 
     explicit Track(const Edge& e) : edge(e), dir(e.direction()) {
         dir.x /= e.length;
@@ -32,8 +29,7 @@ struct Track {
     Point2D at(double t) const { return {edge.start.x+t*dir.x, edge.start.y+t*dir.y}; }
 };
 
-// 只在两段的有限端点之间回查三维证据。沿同一高度层要有连续实测点，
-// 根部可见时优先检查根部，不能用上缘跨过局部根部缺口。
+// 共线碎段只有在两端之间的投影点带连续时才连接，不区分观测高度层。
 bool bridge(const Track& a, const Track& b, const Scene& scene, const Policy& cfg,
             Edge& combined, Json& graph)
 {
@@ -53,47 +49,37 @@ bool bridge(const Track& a, const Track& b, const Scene& scene, const Policy& cf
     for (const auto& p : {a.edge.start,a.edge.end,b.edge.start,b.edge.end})
         if (offset(p) > cfg.lineTolerance*0.5) return false;
 
-    std::array<std::vector<double>,3> samples;
-    bool rootVisible = false;
+    std::vector<double> ts;
     for (const auto& p : scene.aligned) {
-        double h = scene.z0-p.z;
-        if (!p.getVector3fMap().allFinite() || h <= 2*cfg.planeTolerance) continue;
+        if (!p.getVector3fMap().allFinite() || scene.z0-p.z<cfg.projectionClearance) continue;
         const Point2D q(p.x,p.y);
-        const double t = a.along(q);
-        if (t < left-cfg.gap || t > right+cfg.gap || offset(q) > cfg.lineTolerance) continue;
-        const int layer = h <= cfg.rootHeight ? 0 : h <= 2*cfg.rootHeight ? 1 : 2;
-        if (layer == 0) rootVisible = true;
-        samples[layer].push_back(t);
+        const double t=a.along(q);
+        if (t>=left-cfg.gap && t<=right+cfg.gap && offset(q)<=cfg.lineTolerance) ts.push_back(t);
     }
-    for (int layer=0; layer<(rootVisible ? 1 : 3); ++layer) {
-        auto& ts = samples[layer];
-        if (ts.empty()) continue;
-        std::sort(ts.begin(),ts.end());
-        if (ts.front()>left || ts.back()<right) continue;
-        double prev = ts.front();
-        int support = 0;
-        for (double t : ts) {
-            if (t-prev > cfg.gap) { support = 0; break; }
-            if (t > left && t < right && t-prev > eps) ++support;
-            prev = t;
-        }
-        if (support < 2) continue;
-        combined = a.edge;
-        combined.start = first;
-        combined.end = last;
-        combined.length = length;
-        combined.line = Line2D(dir.y,-dir.x,dir.x*first.y-dir.y*first.x);
-        combined.angle = combined.line.angle*180/M_PI;
-        combined.inlier_indices.insert(combined.inlier_indices.end(),
-            b.edge.inlier_indices.begin(),b.edge.inlier_indices.end());
-        combined.rib.review |= b.edge.rib.review || layer != 0;
-        graph["bridges"].push_back({{"from",xy(a.at(left))},{"to",xy(a.at(right))},
-                                    {"layer",layer},{"observations",support}});
-        return true;
+    if (ts.empty()) return false;
+    std::sort(ts.begin(),ts.end());
+    if (ts.front()>left || ts.back()<right) return false;
+    int support=0;
+    double prev=ts.front();
+    for (double t:ts) {
+        if (t-prev>cfg.gap) return false;
+        if (t>left && t<right && t-prev>eps) ++support;
+        prev=t;
     }
-    return false;
+    if (support<2) return false;
+    combined = a.edge;
+    combined.start = first;
+    combined.end = last;
+    combined.length = length;
+    combined.line = Line2D(dir.y,-dir.x,dir.x*first.y-dir.y*first.x);
+    combined.angle = combined.line.angle*180/M_PI;
+    combined.inlier_indices.insert(combined.inlier_indices.end(),
+        b.edge.inlier_indices.begin(),b.edge.inlier_indices.end());
+    combined.rib.review=true;
+    graph["bridges"].push_back({{"from",xy(a.at(left))},{"to",xy(a.at(right))},
+                                {"observations",support},{"method","projection"}});
+    return true;
 }
-
 
 // 配对仅建立结构假设，不在未观测的一侧生成焊缝。比较公共区间两端的间距，
 // 避免短边沿长边外推后产生假交点。优先选择覆盖高、宽度稳定的组合。
@@ -135,15 +121,11 @@ void pairTracks(std::vector<Track>& tracks, Json& graph, const Policy& cfg)
     }
 }
 
-// 先在原始高度上做分层，再沿单侧边线统计覆盖。每格只投一票，避免密集的
-// 上缘代替根部。双侧共有的点归最近侧，底板噪声带不计入根部。
+// 三维板面仅用于确定结构和交接关系，不按高度分层切断已拟合的边界。
 void profile(size_t i, std::vector<Track>& tracks, const Scene& scene, Json& graph,
              const Policy& cfg)
 {
     auto& a = tracks[i];
-    const int n = std::max(1, int(std::ceil(a.edge.length/cfg.gap)));
-    a.bin = a.edge.length/n;
-    a.layers.resize(n);
     Eigen::Vector3d mean = Eigen::Vector3d::Zero();
     Eigen::Matrix3d scatter = Eigen::Matrix3d::Zero();
     std::vector<double> heights;
@@ -162,8 +144,6 @@ void profile(size_t i, std::vector<Track>& tracks, const Scene& scene, Json& gra
         const Eigen::Vector3d delta = sample - mean;
         mean += delta / double(heights.size());
         scatter += delta * (sample-mean).transpose();
-        a.layers[std::min(n-1, int(t/a.bin))] |= h <= cfg.rootHeight ? 1 :
-                                               h <= 2*cfg.rootHeight ? 2 : 4;
     }
 
     Json face = {{"samples",heights.size()},{"supported",false}};
@@ -189,28 +169,8 @@ void profile(size_t i, std::vector<Track>& tracks, const Scene& scene, Json& gra
         }
     }
     if (!face.at("supported").get<bool>()) a.edge.rib.review = true;
-    auto root = [&](int j) { return (a.layers[j]&1) != 0; };
-    // 对局部缺失要求前后都有连续根部支撑。整条根部不可见时标记待复核，
-    // 不把遮挡当成实体过焊孔，也不能把上缘直接判为可执行轨迹。
-    for (int j=0; j<n;) {
-        if (root(j)) { ++j; continue; }
-        const int start = j;
-        int upper = 0;
-        while (j<n && !root(j)) {
-            if (a.layers[j] & 6) ++upper;
-            ++j;
-        }
-        if (j-start < cfg.minMissingBins) continue;
-        const bool anchored = start >= 2 && j+1 < n && root(start-2) && root(j+1);
-        const bool covered = upper >= (j-start)*cfg.minRootCoverage;
-        a.edge.rib.review = true;
-        if (anchored) a.exclusions.emplace_back(start*a.bin, j*a.bin);
-        graph["gaps"].push_back({{"edge",i}, {"from",xy(a.at(start*a.bin))},
-            {"to",xy(a.at(j*a.bin))}, {"excluded",anchored},
-            {"kind",anchored ? (covered ? "root_opening_candidate" : "missing") : "unobserved"}});
-    }
     graph["edges"].push_back({{"id",i},{"face",face},{"rib",a.edge.rib.id},{"side",a.edge.rib.side},
-        {"start",xy(a.edge.start)},{"end",xy(a.edge.end)},{"bin_mm",a.bin},{"layers",a.layers}});
+        {"start",xy(a.edge.start)},{"end",xy(a.edge.end)}});
 }
 
 bool blocked(const Track& t, double x)
@@ -218,6 +178,51 @@ bool blocked(const Track& t, double x)
     return std::any_of(t.exclusions.begin(),t.exclusions.end(),[&](Interval span){
         return x > span.first && x < span.second;
     });
+}
+
+// 一条连续背边可能对应多段正面。只把同向、同侧、宽度稳定且投影互不重叠的
+// 实测片段归为同一块板。这里只补拓扑关联，不跨片段补线。
+void pairFragments(std::vector<Track>& tracks,Json& graph,const Policy& cfg)
+{
+    struct Part { int id; double lo,hi,width; };
+    for (int i=0;i<int(tracks.size());++i) {
+        auto& a=tracks[i];
+        if (a.mate>=0) continue;
+        std::vector<Part> pieces;
+        for (int j=0;j<int(tracks.size());++j) {
+            const auto& b=tracks[j];
+            if (i==j || b.mate>=0 || b.edge.length>=a.edge.length ||
+                std::abs(dot(a.dir,b.dir))<std::cos(cfg.parallelDegrees*M_PI/180)) continue;
+            double u=a.along(b.edge.start),v=a.along(b.edge.end);
+            if (u>v) std::swap(u,v);
+            if (u < -cfg.junctionGuard || v>a.edge.length+cfg.junctionGuard) continue;
+            double r=a.offset(b.edge.start),t=a.offset(b.edge.end);
+            if (r*t<=0 || std::min(std::abs(r),std::abs(t))<cfg.minWidth ||
+                std::max(std::abs(r),std::abs(t))>cfg.maxWidth ||
+                std::abs(r-t)>2*cfg.lineTolerance) continue;
+            pieces.push_back({j,std::max(0.,u),std::min(a.edge.length,v),(r+t)/2});
+        }
+        if (pieces.size()<2) continue;
+        std::sort(pieces.begin(),pieces.end(),[](Part a,Part b){return a.lo<b.lo;});
+        double end=0,length=0,width=pieces.front().width;
+        bool valid=true;
+        for (auto p:pieces) {
+            if (p.lo<end-cfg.lineTolerance || p.hi<=p.lo ||
+                std::abs(p.width-width)>2*cfg.lineTolerance) { valid=false; break; }
+            length+=p.hi-std::max(end,p.lo);
+            end=p.hi;
+        }
+        if (!valid || length<a.edge.length*cfg.minOverlap) continue;
+        a.mate=pieces.front().id;
+        a.edge.rib.side=width>0?-1:1;
+        for (auto p:pieces) {
+            auto& b=tracks[p.id];
+            b.mate=i;
+            b.edge.rib.id=a.edge.rib.id;
+            b.edge.rib.side=-a.edge.rib.side;
+            graph["pairs"].push_back({{"edges",{i,p.id}},{"width_mm",std::abs(p.width)},{"fragment",true}});
+        }
+    }
 }
 
 void junctions(std::vector<Track>& tracks, Json& graph, const Policy& cfg)
@@ -261,6 +266,26 @@ void junctions(std::vector<Track>& tracks, Json& graph, const Policy& cfg)
     for (size_t i=0; i<tracks.size(); ++i) {
         auto& t = tracks[i];
         auto& hits = contacts[i];
+        // 一侧交点已测得，另一条配对支边因遮挡稍短时，只在主边扣除板厚。
+        // 不延伸短边，也不凭这个交点新增立焊。原始孔洞具有更高优先级。
+        if (cfg.doubleSide) {
+            const size_t observed=hits.size();
+            for (size_t j=0;j<observed;++j) {
+                const int mate=tracks[hits[j].branch].mate;
+                if (mate<0 || std::any_of(hits.begin(),hits.end(),[&](Contact c){return int(c.branch)==mate;}))
+                    continue;
+                const auto& b=tracks[mate];
+                const double det=cross(t.dir,b.dir);
+                if (std::abs(det)<std::sin(cfg.minBranchDegrees*M_PI/180)) continue;
+                const auto delta=diff(b.edge.start,t.edge.start);
+                const double u=cross(delta,b.dir)/det,v=cross(delta,t.dir)/det;
+                const double missing=std::max(-v,v-b.edge.length);
+                if (missing<=0 || missing>cfg.maxWidth || std::abs(u-hits[j].t)>cfg.maxWidth/std::abs(det) ||
+                    u<cfg.junctionGuard || u>t.edge.length-cfg.junctionGuard || blocked(t,u)) continue;
+                hits.push_back({size_t(mate),u});
+                t.edge.rib.review=true;
+            }
+        }
         for (const auto& hit : hits) {
             const int mate = tracks[hit.branch].mate;
             auto other = std::find_if(hits.begin(),hits.end(),[&](Contact c){
@@ -277,6 +302,175 @@ void junctions(std::vector<Track>& tracks, Json& graph, const Policy& cfg)
         }
     }
 }
+
+// 沿支板延伸方向查原始三维点。跳过主板自身的点带，防止把主板的上缘
+// 当成支板抵达交点的依据。只有分格连续、且有高度跨度才允许参与实焊规划。
+struct Trace {
+    int cells=0,seen=0,faces=0;
+    bool reaches=false;
+    bool solid() const { return cells>0 && faces==cells && reaches; }
+};
+Trace traceTip(const Scene& scene,const Track& b,const Track& mate,double t,double gap,const Policy& cfg)
+{
+    Trace r;
+    const double skip=cfg.junctionTolerance;
+    // 只统计拟合端点之前的缺口，不能让自由端自身给延伸段投票。
+    const double span=gap-skip;
+    r.cells=std::max(1,int(std::ceil(span/cfg.sidePitch)));
+    struct Cell { bool seen=false; int n=0; double low=1e9,high=0; };
+    std::vector<Cell> cells(r.cells);
+    for (const auto& p:scene.aligned) {
+        const double h=scene.z0-p.z;
+        if (!p.getVector3fMap().allFinite() || h<=2*cfg.planeTolerance) continue;
+        const Point2D q(p.x,p.y);
+        const double u=(b.along(q)-t)*(t<0?1:-1)-skip;
+        if (u<0 || u>=span || std::abs(b.offset(q))>2*cfg.lineTolerance) continue;
+        auto& cell=cells[std::min(r.cells-1,int(u*r.cells/span))];
+        // 宽走廊可用于寻找弱线索，实焊候选必须分别得到各自近侧的点。
+        if (u<=cfg.sidePitch) r.reaches=true;
+        cell.seen=true;
+        if (std::abs(b.offset(q))>cfg.lineTolerance ||
+            std::abs(mate.offset(q))<=std::abs(b.offset(q))) continue;
+        ++cell.n;
+        cell.low=std::min(cell.low,h);
+        cell.high=std::max(cell.high,h);
+    }
+    for (const auto& c:cells) {
+        r.seen+=c.seen;
+        r.faces+=c.n>=cfg.minNeighbours && c.high-c.low>=cfg.faceMinHeight;
+    }
+    return r;
+}
+
+// 只有推算时才使用较大的搜索半径。两侧必须各自有拟合边，不用板厚偏移造点。
+void recoverJunctions(std::vector<Track>& tracks,Json& graph,const Scene& scene,const Policy& cfg)
+{
+    auto& obs=graph.at("observations");
+    auto& plans=graph["proposed_contacts"]=Json::array();
+    const int count=int(tracks.size());
+    auto supported=[&](int i){return graph.at("edges")[i].at("face").at("supported").get<bool>();};
+    auto existing=[&](int main,int branch,Point2D p) {
+        for (const auto& o:obs) {
+            const auto& ids=o.at("edges");
+            const auto& q=o.at("xy");
+            if (p.distance({q[0].get<double>(),q[1].get<double>()})>2*cfg.maxWidth) continue;
+            for (int k:{0,1}) if (tracks[ids[k].get<int>()].edge.rib.id==tracks[main].edge.rib.id &&
+                tracks[ids[1-k].get<int>()].edge.rib.id==tracks[branch].edge.rib.id) return true;
+        }
+        return false;
+    };
+    const double sine=std::sin(cfg.minBranchDegrees*M_PI/180);
+    struct Tip { int edge; double u,t,gap; Trace trace; };
+    struct Pair { int main; Tip a,b; bool strong; };
+    std::vector<Pair> pairs;
+    for (int i=0;i<count;++i) {
+        auto& a=tracks[i];
+        auto intersect=[&](int j,Tip& hit) {
+            const auto& b=tracks[j];
+            double det=cross(a.dir,b.dir);
+            if (a.edge.rib.id==b.edge.rib.id || std::abs(det)<sine) return false;
+            if (a.mate>=0 && a.offset(tracks[a.mate].edge.center())*a.offset(b.edge.center())>0) return false;
+            const auto delta=diff(b.edge.start,a.edge.start);
+            double u=cross(delta,b.dir)/det,t=cross(delta,a.dir)/det;
+            hit={j,u,t,std::max(-t,t-b.edge.length),{}};
+            return !blocked(a,u) && !blocked(b,t);
+        };
+        for (int j=0;j<count;++j) {
+            auto& b=tracks[j];
+            Tip x{},y{};
+            if (!intersect(j,x)) continue;
+            const double margin=std::min(x.u,a.edge.length-x.u);
+            const auto p=a.at(x.u);
+            if (margin< -cfg.junctionTolerance || existing(i,j,p)) continue;
+            // 主面在端部附近终止，横筋末端落在其背面。端部保护只约束平焊切分，
+            // 不应删除有两面支撑的角点。只裁掉超出近面的部分，不向空白延伸。
+            if (margin<=cfg.junctionTolerance && a.mate>=0 && supported(i) && supported(j) &&
+                x.gap< -cfg.junctionTolerance && x.gap>=-cfg.junctionGuard) {
+                const auto& back=tracks[a.mate];
+                const auto tip=x.t<b.edge.length/2?b.edge.start:b.edge.end;
+                const double s=back.along(tip);
+                if (s<0 || s>back.edge.length || std::abs(back.offset(tip))>cfg.junctionTolerance ||
+                    blocked(back,s) || !b.exclusions.empty()) continue;
+                obs.push_back({{"kind","end_contact"},{"edges",{i,j}},{"xy",xy(p)},{"branch",j}});
+                b.exclusions.emplace_back(x.t<b.edge.length/2?0:x.t,x.t<b.edge.length/2?x.t:b.edge.length);
+                b.edge.joints.push_back(p);
+                a.edge.joints.push_back(p);
+                b.edge.rib.review=true;
+                continue;
+            }
+            if (margin<cfg.junctionGuard || b.mate<=j || !intersect(b.mate,y) ||
+                tracks[b.mate].mate!=j || y.u<cfg.junctionGuard || y.u>a.edge.length-cfg.junctionGuard) continue;
+            const double width=std::abs(x.u-y.u)*std::abs(cross(a.dir,b.dir));
+            if (width<cfg.minWidth || width>cfg.maxWidth ||
+                a.offset(b.edge.center())*a.offset(tracks[b.mate].edge.center())<=0) continue;
+            auto allowed=[&](const Tip& h) {
+                return h.gap>cfg.junctionTolerance && h.gap<=std::min(cfg.jointSearch,
+                    tracks[h.edge].edge.length*cfg.jointSearchFraction);
+            };
+            if (!allowed(x) || !allowed(y)) continue;
+            bool obstructed=false;
+            for (auto span:a.exclusions)
+                if (std::max(std::min(x.u,y.u),span.first)<std::min(std::max(x.u,y.u),span.second))
+                    obstructed=true;
+            // 支板与目标之间若已穿过其他实体边，不能跳过近边去连远处平行板。
+            for (const auto& h:{x,y}) {
+                const auto& edge=tracks[h.edge];
+                for (const auto& other:tracks) {
+                    double det=cross(edge.dir,other.dir);
+                    if (other.edge.rib.id==a.edge.rib.id || std::abs(det)<sine) continue;
+                    const auto delta=diff(other.edge.start,edge.edge.start);
+                    double u=cross(delta,other.dir)/det,v=cross(delta,edge.dir)/det;
+                    const double gap=std::max(-u,u-edge.edge.length);
+                    if (gap>=0 && gap<h.gap-cfg.junctionTolerance && (u<0)==(h.t<0) &&
+                        v>=0 && v<=other.edge.length && !blocked(other,v)) obstructed=true;
+                }
+            }
+            if (obstructed) continue;
+            x.trace=traceTip(scene,b,tracks[y.edge],x.t,x.gap,cfg);
+            y.trace=traceTip(scene,tracks[y.edge],b,y.t,y.gap,cfg);
+            if (std::max(double(x.trace.seen)/x.trace.cells,double(y.trace.seen)/y.trace.cells)<cfg.minOverlap)
+                continue;
+            // 支板自身会给主面交点所在格投票，可能掩盖缺口。分别在接触区外
+            // 双侧主板与两条支板边均有板面依据时，直接按接触范围切分。
+            const bool strong=a.mate>=0 && supported(i) && x.trace.solid() && y.trace.solid();
+            pairs.push_back({i,x,y,strong});
+        }
+    }
+    // 弱证据只在同一主面有多根同向、不同位置的横筋反复出现时保留为待补测。
+    std::stable_sort(pairs.begin(),pairs.end(),[](const Pair& x,const Pair& y){
+        return x.main==y.main?x.a.u<y.a.u:x.main<y.main;
+    });
+    for (const auto& pair:pairs) {
+        auto& a=tracks[pair.main];
+        const auto& b=tracks[pair.a.edge];
+        int repeats=0;
+        for (const auto& other:pairs) {
+            const auto& t=tracks[other.a.edge];
+            if (other.main!=pair.main || b.edge.rib.id==t.edge.rib.id ||
+                std::abs(pair.a.u-other.a.u)<cfg.maxWidth ||
+                a.offset(b.edge.center())*a.offset(t.edge.center())<=0 ||
+                std::abs(dot(b.dir,t.dir))<std::cos(cfg.parallelDegrees*M_PI/180)) continue;
+            if (other.a.trace.reaches || other.b.trace.reaches) ++repeats;
+        }
+        if (!pair.strong && repeats<cfg.minParallelPeers) continue;
+        if (existing(pair.main,pair.a.edge,a.at(pair.a.u))) continue;
+        const double lo=std::min(pair.a.u,pair.b.u),hi=std::max(pair.a.u,pair.b.u);
+        Json contact={{"edge",pair.main},{"from",xy(a.at(lo))},{"to",xy(a.at(hi))},
+            {"inferred",true},{"branch_rib",b.edge.rib.id},{"parallel_peers",repeats}};
+        a.edge.rib.review=true;
+        if (pair.strong) {
+            a.exclusions.emplace_back(lo,hi);
+            graph["contacts"].push_back(contact);
+        } else plans.push_back(contact);
+        for (const auto& h:{pair.a,pair.b}) {
+            obs.push_back({{"kind","extended_T"},{"edges",{pair.main,h.edge}},{"branch",h.edge},
+                {"xy",xy(a.at(h.u))},{"gap_mm",h.gap},{"supported_bins",h.trace.seen},
+                {"bins",h.trace.cells},{"pending_contact",!pair.strong}});
+            a.edge.joints.push_back(a.at(h.u));
+        }
+    }
+}
+
 
 // 交点和禁焊区间均以同一原始边为基准。禁焊区间不可被最短段规则吞并。
 void generate(size_t index, Track& track, const Scene& scene, Result& result, const Policy& cfg)
@@ -308,16 +502,7 @@ void generate(size_t index, Track& track, const Scene& scene, Result& result, co
         for (const auto& point : e.joints)
             if (std::min(point.distance(seam.start),point.distance(seam.end)) <= cfg.junctionTolerance+eps)
                 seam.joints.push_back(point);
-        int root = 0, bins = 0;
-        for (size_t j=0; j<track.layers.size(); ++j) {
-            const double middle = (j+0.5)*track.bin;
-            if (middle < lo || middle >= hi) continue;
-            ++bins;
-            if (track.layers[j]&1) ++root;
-        }
-        seam.rib.rootCoverage = double(root)/std::max(1,bins);
-        seam.rib.review |= seam.rib.rootCoverage < cfg.minRootCoverage ||
-                           (breaks.size()>2 && seam.length < cfg.junctionGuard);
+        seam.rib.review |= breaks.size()>2 && seam.length<cfg.junctionGuard;
         for (int id : e.inlier_indices) {
             const auto& p = scene.boundary.at(id);
             const double t = track.along({p.x,p.y});
@@ -327,7 +512,7 @@ void generate(size_t index, Track& track, const Scene& scene, Result& result, co
         if (seam.inlier_indices.empty()) continue;
         result.graph["seams"].push_back({{"id",result.seams.size()+1},{"edge",index},
             {"rib",seam.rib.id},{"side",seam.rib.side},{"start",xy(seam.start)},{"end",xy(seam.end)},
-            {"root_coverage",seam.rib.rootCoverage},{"requires_review",seam.rib.review}});
+            {"requires_review",seam.rib.review}});
         result.seams.push_back(std::move(seam));
     }
 }
@@ -340,11 +525,11 @@ Result build(const Scene& scene, std::vector<Edge> edges, const Policy& cfg)
     graph["z0"] = scene.z0;
     graph["axis"] = {scene.axis.x(),scene.axis.y(),scene.axis.z()};
     graph["angle_rad"] = scene.angle;
-    graph["root_height_mm"] = cfg.rootHeight;
-    for (const char* key : {"edges","pairs","nodes","contacts","gaps","seams","bridges"})
+    graph["geometry_basis"]="projected_contour";
+    for (const char* key : {"edges","pairs","nodes","contacts","seams","bridges"})
         graph[key] = Json::array();
-    if (!(cfg.gap > 0 && cfg.rootHeight > 2*cfg.planeTolerance))
-        throw std::invalid_argument("肋板分层参数无效");
+    if (!(cfg.gap > 0 && cfg.projectionClearance > 0))
+        throw std::invalid_argument("筋板投影参数无效");
     std::vector<Track> tracks;
     for (auto& edge : edges) {
         if (!(edge.length > eps)) continue;
@@ -363,8 +548,47 @@ Result build(const Scene& scene, std::vector<Edge> edges, const Policy& cfg)
     }
     pairTracks(tracks,graph,cfg);
     for (size_t i=0; i<tracks.size(); ++i) profile(i,tracks,scene,graph,cfg);
+    if (cfg.doubleSide) {
+        // 在重新归并正背面前保留原始交点，V 编号可回查。后续取消背面切点时
+        // 不丢弃该处观测，立焊必须同时得到相交两条边的端点支持。
+        auto raw=tracks;
+        Result original;
+        Policy observed=cfg;
+        observed.doubleSide=false;
+        junctions(raw,original.graph,observed);
+        for (size_t i=0;i<raw.size();++i) generate(i,raw[i],scene,original,cfg);
+        auto& observations=graph["observations"]=Json::array();
+        for (const auto& node:original.graph["nodes"]) {
+            if (node.at("kind")=="X_candidate") continue;
+            const auto& p=node.at("xy");
+            Point2D q(p[0].get<double>(),p[1].get<double>());
+            bool attached=true;
+            for (const auto& id:node.at("edges")) {
+                bool found=false;
+                for (size_t k=0;k<original.seams.size();++k) {
+                    if (original.graph["seams"][k]["edge"]!=id) continue;
+                    const auto& e=original.seams[k];
+                    if (std::min(e.start.distance(q),e.end.distance(q))<=cfg.junctionTolerance+eps)
+                        found=true;
+                }
+                attached&=found;
+            }
+            if (attached) observations.push_back(node);
+        }
+        pairFragments(tracks,graph,cfg);
+        for (size_t i=0;i<tracks.size();++i) {
+            graph["edges"][i]["rib"]=tracks[i].edge.rib.id;
+            graph["edges"][i]["side"]=tracks[i].edge.rib.side;
+        }
+    }
     junctions(tracks,graph,cfg);
+    if (cfg.doubleSide) {
+        if (!(cfg.sidePitch>0 && cfg.jointSearch>0 && cfg.jointSearchFraction>0 && cfg.minParallelPeers>0))
+            throw std::invalid_argument("交接搜索参数无效");
+        recoverJunctions(tracks,graph,scene,cfg);
+    }
     for (size_t i=0; i<tracks.size(); ++i) generate(i,tracks[i],scene,result,cfg);
+    if (cfg.doubleSide) planJoints(scene,result,cfg);
     return result;
 }
 

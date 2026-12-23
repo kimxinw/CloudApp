@@ -7,7 +7,7 @@ using Cloud = pcl::PointCloud<pcl::PointXYZ>;
 
 struct Policy {
     double planeTolerance = 2.0;
-    double projectionClearance = 10.0; // 仅供轮廓提取，根部证据单独保留
+    double projectionClearance = 10.0; // 参与投影的最低离板高度
     int meanK = 50;
     double sigma = 1.0;
     double localRadius = 6.0;
@@ -20,13 +20,22 @@ struct Policy {
     double parallelDegrees = 3.0;
     double minWidth = 3.0;
     double maxWidth = 20.0;
+    double missingWidth = 6.0; // 单侧缺测时的名义板厚，mm。0 关闭偏置，不覆盖双侧实测板厚。
     double minOverlap = 0.65;
     double junctionTolerance = 4.0;
     double minBranchDegrees = 45.0;
     double junctionGuard = 20.0;
-    double rootHeight = 25.0;
-    double minRootCoverage = 0.6;
-    int minMissingBins = 3;
+    // 直线双面工艺只在直线任务入口启用。圆弧仍按原单面流程选侧。
+    bool doubleSide = false;
+    double jointSearch = 100;      // 双边支板端部最大搜索距离，mm，仅用于发现候选
+    double jointSearchFraction = 0.15; // 搜索上限同时受各自实测边长度约束
+    int minParallelPeers = 2;      // 弱证据须有其他平行支板在同一主面得到印证
+    double verticalWindow = 70;   // 沿每块筋板分别回查交点附近的实测高度，mm
+    double heightPitch = 10;      // 两板共同支撑的连续高度格，mm
+    double minVerticalSpan = 20;  // 可规划的最小共同观测跨度，mm，不作为默认焊长
+    // 仅允许投影持续有点带支撑的同侧片段拼接，不跨筋板交接。
+    double maxReviewGap = 100;      // 局部缺测上限，mm
+    double maxMissingFraction = 0.25; // 同面整条候选允许缺测的长度比例上限
     // 圆弧搜索的长度单位为 mm，角度单位为度。半径上下限只约束候选模型。
     double arcMinRadius = 35, arcMaxRadius = 1500;
     double arcGrid = 3;             // 均衡高低密度点带的投票权
@@ -37,6 +46,20 @@ struct Policy {
     double arcDirectionError = 18;
     double arcMinOccupancy = 0.72;
     double arcTangentDegrees = 12;
+    // 宽点带选侧拟合的高度、覆盖与精度要求。
+    double faceMinHeight = 15;     // 同一角度格的高度跨度 mm
+    double faceCoverage = 0.60;    // 跨高度支撑格比例
+    double faceMaxP90 = 2;         // 柱面径向残差 mm
+    // 凸形筋板单面焊。0 按整组的工件支撑自动选侧，±1 强制背离/朝向圆心。
+    int singleSide = 0;
+    double sideNear = 70;          // 近处底板支撑搜索上限，mm，排除筋板自身宽度
+    double sideReach = 420;        // 相邻构件搜索上限，mm，实际不超过局部半径
+    double sideMargin = 0.12;      // 双侧有效弧长覆盖率的最小差值
+    double approachOffset = 20;    // 工件侧斜进退枪的水平退让量与抬高量，mm，仅用于离线草案
+    double transferClearance = 50; // 离线转移平面高于场景最高观测点的距离，mm
+    double sidePitch = 10;         // 径向截面沿弧长分格，mm
+    double sideQuantile = 0.75;    // 宽点带中的目标侧分位数
+    double sideTail = 0.90;        // 同角度另一侧观测的判别分位数
 };
 
 struct Scene {
@@ -46,9 +69,20 @@ struct Scene {
     float angle = 0, z0 = 0;
 };
 
+// 每个可选圆弧单独编号。宽点带选侧后需独立确认。
+struct ArcJob {
+    int source=0, seamId=0;
+    Arc2D curve;
+    std::vector<Arc2D> measured;
+    bool projected=false;
+    bool available() const { return projected || !measured.empty(); }
+};
 struct Result {
     std::vector<WeldSeam2D> seams;
-    std::vector<WeldArc2D> arcs;   // 连续结构轮廓，根部空段另记在图中
+    std::vector<WeldLSeam3D> verticals; // 仅含位置和高度均有依据的立焊侧
+    std::vector<WeldArc2D> arcs;   // 投影边界拟合的结构圆弧
+    std::vector<std::vector<Arc2D>> inferred; // 与 arcs 同下标，绝不写入实测区间
+    std::vector<ArcJob> arcJobs; // 和 graph.arc_jobs 同顺序，保留原始 arcs/inferred 供核查
     nlohmann::json graph;  // 结构边、配对、连接、缺口、最终区间
 };
 
@@ -59,8 +93,31 @@ Result extract(const Scene& scene, const Policy& policy = {});
 std::vector<WeldArc2D> fitArcs(const Scene& scene, std::vector<WeldSeam2D>& lines,
                               const Policy& policy = {});
 void profileArcs(const Scene& scene, Result& result, const Policy& policy);
-// 按独立实测区间输出，禁止用端点连线替代圆弧。
-nlohmann::json arcPath(const Result& result, const std::vector<int>& selected);
+void projectArcContours(Result& result);
+// 提取后执行一次。双面模式下同步整理同侧直边，原始证据保存在 graph.arcs 和 graph.raw_seams。
+void planSingleSide(const Scene& scene,Result& result,const Policy& policy = {});
+struct ArcApproval {
+    int index; // 已整理任务时为 arcJobs 下标，否则为原始 arcs 下标
+    int side;  // 人工核对的施焊侧，内侧 -1，外侧 +1
+    bool sideChecked, endpointsChecked;
+};
+// 无单独确认时只导出直接检出的轮廓。推算区间逐条核对，不能由全选隐式授权。
+nlohmann::json arcPath(const Result& result, const std::vector<int>& selected,
+                       const std::vector<ArcApproval>& approvals = {});
 Result build(const Scene& scene, std::vector<WeldSeam2D> edges, const Policy& policy = {});
+// 选定圆弧侧别后再确定相切直边，保留原始分段以便复核。
+void refineStraightPaths(const Scene& scene,Result& result,const Policy& policy);
+// 在单面选侧后统一分段编号、对齐自由端，并为缺测侧构造待确认的候选。
+void prepareStraightJobs(const Scene& scene,Result& result,const Policy& policy);
+void prepareArcJobs(Result& result,const Policy& policy,int& serial);
+// 仅接受本次勾选的数字编号，允许不连续和规划器重排。
+bool formatRobotPath(nlohmann::json& execution,nlohmann::json& selection,
+                     const std::vector<int>& seamIds);
+bool matchesSelection(const nlohmann::json& execution,const nlohmann::json& selection);
+void planJoints(const Scene& scene,Result& result,const Policy& policy);
+// 输出完整离线候选计划。缺测和未授权推算单独列出，绝不写入机器人执行文件。
+nlohmann::json allPaths(const Scene& scene,const Result& result,const Policy& policy = {},
+                        const std::vector<ArcApproval>& approvals = {});
+bool savePlan(const QString& path,const nlohmann::json& plan);
 bool saveGraph(const QString& path, const Result& result);
 }

@@ -1161,9 +1161,36 @@
               </spacer>
              </item>
              <item>
+              <widget class="QLabel" name="label_2">
+               <property name="text">
+                <string>过滤下限：</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QLineEdit" name="h0_edi">
+               <property name="text">
+                <string>0</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <spacer name="horizontalSpacer_55">
+               <property name="orientation">
+                <enum>Qt::Orientation::Horizontal</enum>
+               </property>
+               <property name="sizeHint" stdset="0">
+                <size>
+                 <width>40</width>
+                 <height>20</height>
+                </size>
+               </property>
+              </spacer>
+             </item>
+             <item>
               <widget class="QLabel" name="label_7">
                <property name="text">
-                <string>平台高度：</string>
+                <string>过滤上限</string>
                </property>
               </widget>
              </item>
@@ -1208,29 +1235,18 @@
               </spacer>
              </item>
              <item>
-              <widget class="QPushButton" name="pushButton_26">
-               <property name="text">
-                <string>直焊缝生成</string>
-               </property>
+              <widget class="QDoubleSpinBox" name="missingWidth">
+               <property name="toolTip"><string>仅对未识别另一侧的直线筋板使用固定厚度。0 关闭偏置，推算结果须确认。</string></property>
+               <property name="prefix"><string>偏置 </string></property>
+               <property name="suffix"><string> mm</string></property>
+               <property name="specialValueText"><string>关闭偏置</string></property>
+               <property name="singleStep"><double>0.500000000000000</double></property>
               </widget>
              </item>
              <item>
-              <spacer name="horizontalSpacer_53">
-               <property name="orientation">
-                <enum>Qt::Orientation::Horizontal</enum>
-               </property>
-               <property name="sizeHint" stdset="0">
-                <size>
-                 <width>40</width>
-                 <height>20</height>
-                </size>
-               </property>
-              </spacer>
-             </item>
-             <item>
-              <widget class="QPushButton" name="pushButton_7">
+              <widget class="QPushButton" name="pushButton_26">
                <property name="text">
-                <string>圆弧焊缝生成</string>
+                <string>焊缝自动提取</string>
                </property>
               </widget>
              </item>

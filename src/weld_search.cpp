@@ -112,6 +112,7 @@ struct WeldSeamInfo  {
     int id;              // 焊缝序号
     int group_id;        // 分组序号
     RibTag rib;
+    int jointId=0, jointSide=0, observation=0;
     Vec3 start_point;    // 起点坐标（3D）
     Vec3 end_point;      // 终点坐标（3D）
     Vec3 direction;      // 方向向量
@@ -187,6 +188,13 @@ struct WeldSeamInfo  {
             seam.rib.id = data.at("rib_id").get<int>();
             seam.rib.side = data.at("rib_side").get<int>();
             seam.rib.review = data.value("requires_review", false);
+        }
+        if (json_str.find("\"joint_id\"")!=std::string::npos) {
+            const auto data=nlohmann::json::parse(json_str);
+            seam.jointId=data.at("joint_id");
+            seam.jointSide=data.at("joint_side");
+            seam.observation=data.at("observation");
+            seam.rib.review=data.value("requires_review",true);
         }
         // 提取start_point [x, y, z]
         seam.start_point = parse_vec3(json_str, "\"start_point\"");
@@ -349,6 +357,7 @@ struct WeldSeamInfo  {
 
         // 确保立焊缝从高度最小的点开始
         seam.normalize_vertical_seam();
+        if (seam.jointId) seam.direction=(seam.end_point-seam.start_point).normalized();
 
         return seam;
     }
@@ -642,6 +651,23 @@ public:
                 } else {
                     group->seam_ids.push_back(seam.id);
                 }
+                continue;
+            }
+            // 交线两侧作为同一规划组，不与其他交点做位置平均或遗传重排。
+            if (seam.jointId && seam.weld_position==WeldPosition::VERTICAL) {
+                auto it=std::find_if(groups.begin(),groups.end(),[&](const SeamGroup& g) {
+                    return g.weld_position==WeldPosition::VERTICAL &&
+                        find_seam_by_id(seams,g.seam_ids.front()).jointId==seam.jointId;
+                });
+                if (it==groups.end()) {
+                    SeamGroup g{};
+                    g.group_id=int(groups.size()+1);
+                    g.weld_position=seam.weld_position;
+                    g.weld_type=seam.weld_type;
+                    g.plate_thickness=seam.plate_thickness;
+                    g.seam_ids.push_back(seam.id);
+                    groups.push_back(g);
+                } else it->seam_ids.push_back(seam.id);
                 continue;
             }
             position_groups[seam.weld_position].push_back(seam.id);
@@ -1691,7 +1717,8 @@ public:
             // 组内规划
             // 拓扑区间已沿原边顺序排列。保持分段，不允许 GA 交换到孔洞另一侧再折返。
             const bool ordered = !group->seam_ids.empty() &&
-                find_seam_by_id(input_seams, group->seam_ids.front()).rib.id != 0;
+                (find_seam_by_id(input_seams, group->seam_ids.front()).rib.id != 0 ||
+                 find_seam_by_id(input_seams, group->seam_ids.front()).jointId != 0);
             auto path = ordered ? group->seam_ids :
                 planner.plan_group(*group, input_seams, last_vertical_end);
 
@@ -1806,6 +1833,7 @@ public:
                              const std::string& output_dir) const {
         std::string filepath = output_dir + "/welding_path.json";
         std::ofstream file(filepath);
+        file.precision(12);
 
         file << "{\n";
         file << "  \"path\": [\n";
@@ -1823,6 +1851,13 @@ public:
                 file << "      \"rib_id\": " << seam.rib.id << ",\n";
                 file << "      \"rib_side\": " << seam.rib.side << ",\n";
             }
+            if (seam.jointId) {
+                file << "      \"joint_id\": " << seam.jointId << ",\n";
+                file << "      \"joint_side\": " << seam.jointSide << ",\n";
+                file << "      \"observation\": " << seam.observation << ",\n";
+            }
+            if (seam.jointId || seam.rib.id)
+                file << "      \"requires_review\": " << (seam.rib.review?"true":"false") << ",\n";
             file << "      \"start_point\": [" << seam.start_point.x << ", " << seam.start_point.y << ", " << seam.start_point.z << "],\n";
             file << "      \"end_point\": [" << seam.end_point.x << ", " << seam.end_point.y << ", " << seam.end_point.z << "],\n";
             file << "      \"direction\": [" << seam.direction.x << ", " << seam.direction.y << ", " << seam.direction.z << "],\n";
@@ -3826,11 +3861,18 @@ bool WeldSeamExtractor::generateJSON(
     const std::string& filename,
     WeldType default_type,
     WeldPosition default_position,
-    double default_thickness) {
+    double default_thickness, const std::vector<int>& seamIds) {
 
     // 直线执行协议不支持三点圆弧。拒绝静默丢弧或把弦线交给直线规划器。
     if (!grouped_arcs.empty() || !grouped_seams_with_arc.empty()) return false;
+    // 按分组遍历顺序传入候选编号。未传入时保留旧调用的连续编号。
+    if (!seamIds.empty()) {
+        const std::set<int> unique(seamIds.begin(),seamIds.end());
+        if (unique.size()!=seamIds.size() || *unique.begin()<1 ||
+            seamIds.size()!=getTotalCount(grouped_seams,grouped_seams_with_arc,grouped_arcs,vertical_seams)) return false;
+    }
     std::ofstream file(filename);
+    file.precision(12);
     if (!file.is_open()) {
         return false;
     }
@@ -3861,7 +3903,7 @@ bool WeldSeamExtractor::generateJSON(
             double elevation = std::asin(direction.z) * 180 / M_PI;
 
             file << "    {\n";
-            file << "      \"id\": " << id << ",\n";
+            file << "      \"id\": " << (seamIds.empty()?id:seamIds.at(id-1)) << ",\n";
             file << "      \"group_id\": " << group_id << ",\n";
             if (seam.rib.id) {
                 file << "      \"rib_id\": " << seam.rib.id << ",\n";
@@ -3910,8 +3952,14 @@ bool WeldSeamExtractor::generateJSON(
         double elevation = std::asin(direction.z) * 180 / M_PI;
 
         file << "    {\n";
-        file << "      \"id\": " << id << ",\n";
+        file << "      \"id\": " << (seamIds.empty()?id:seamIds.at(id-1)) << ",\n";
         file << "      \"group_id\": " << (grouped_seams.size() + grouped_seams_with_arc.size() + grouped_arcs.size() + 1) << ",\n";
+        if (seam.jointId) {
+            file << "      \"joint_id\": " << seam.jointId << ",\n";
+            file << "      \"joint_side\": " << seam.side << ",\n";
+            file << "      \"observation\": " << seam.observation << ",\n";
+            file << "      \"requires_review\": " << (seam.review?"true":"false") << ",\n";
+        }
         file << "      \"start_point\": [" << start.x << ", " << start.y << ", " << start.z << "],\n";
         file << "      \"end_point\": [" << end.x << ", " << end.y << ", " << end.z << "],\n";
         file << "      \"direction\": [" << direction.x << ", " << direction.y << ", " << direction.z << "],\n";

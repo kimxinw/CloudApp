@@ -50,7 +50,6 @@ struct RibTag {
     int id = 0;
     int side = 0;
     bool review = false;
-    double rootCoverage = 0;
 };
 
 struct WeldSeam2D {
@@ -93,6 +92,8 @@ struct WeldSeam3D {
 
 struct WeldLSeam3D {
     bool review = false;
+    int jointId=0, side=0, observation=0; // 同一交接的两侧共用 jointId，保留图中 V 编号
+    pcl::PointXYZ approach; // 从起点朝可进枪象限的参考点，与起终点一起变换
     pcl::PointXYZ start;
     pcl::PointXYZ end;
     double angle;
@@ -175,7 +176,7 @@ struct Arc2D {
 
 struct WeldArc2D {
     RibTag rib;
-    std::vector<Arc2D> rootArcs; // 根部复拟合结果，按展开角度排序，缺口两侧独立规划
+    std::vector<Arc2D> contourArcs; // 按展开角度排列的投影轮廓
     Arc2D arc;
     Point2D start;
     Point2D middle;
@@ -401,7 +402,8 @@ public:
         const std::string& filename,
         WeldType default_type = WeldType::FILLET,
         WeldPosition default_position = WeldPosition::FLAT,
-        double default_thickness = 1.0);
+        double default_thickness = 1.0,
+        const std::vector<int>& seamIds = {});
 
 private:
     static double pointToPoint(const pcl::PointXYZ& p1, const pcl::PointXYZ& p2);
