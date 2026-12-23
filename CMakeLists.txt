@@ -94,19 +94,26 @@ add_custom_command(TARGET CloudApp POST_BUILD
 )
 
 # 按需生成离线回归工具，不影响 CloudApp 的默认构建和部署。
-add_executable(SeamCheck EXCLUDE_FROM_ALL tests/seam_check.cpp src/weld_search.cpp)
+add_executable(SeamCheck EXCLUDE_FROM_ALL tests/seam_check.cpp src/weld_search.cpp
+    tests/seam_selection_check.cpp delectseam.cpp delectseam.h delectseam.ui)
+set_target_properties(SeamCheck PROPERTIES AUTOMOC ON AUTOUIC ON AUTOGEN_USE_SYSTEM_INCLUDE OFF)
 target_compile_features(SeamCheck PRIVATE cxx_std_17)
+add_custom_command(TARGET SeamCheck POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:SeamCheck>/platforms"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:Qt6::QOffscreenIntegrationPlugin>"
+            "$<TARGET_FILE_DIR:SeamCheck>/platforms"
+    VERBATIM)
 target_compile_definitions(SeamCheck PRIVATE WELD_SEARCH_STATIC)
-target_compile_options(SeamCheck PRIVATE /arch:AVX /utf-8 /bigobj)
-target_include_directories(SeamCheck PRIVATE include "${JSON_INCLUDE_DIR}")
-target_link_libraries(SeamCheck PRIVATE Qt6::Core ${PCL_LIBRARIES}
+target_compile_options(SeamCheck PRIVATE /arch:AVX /utf-8 /bigobj /MP3)
+target_include_directories(SeamCheck PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" include "${JSON_INCLUDE_DIR}")
+target_link_libraries(SeamCheck PRIVATE Qt6::Widgets ${PCL_LIBRARIES}
     VTK::GUISupportQt VTK::RenderingOpenGL2 VTK::InteractionStyle)
 
 # 三维预处理与拓扑模块只编译一次，界面和离线检查使用相同实现。
-add_library(RibGeometry STATIC src/rib_scene.cpp src/rib_arcs.cpp src/rib_topology.cpp include/rib_topology.h)
+add_library(RibGeometry STATIC src/rib_scene.cpp src/rib_arcs.cpp src/arc_projection.cpp src/rib_topology.cpp src/rib_continuity.cpp src/rib_jobs.cpp src/rib_alignment.cpp include/rib_topology.h)
 target_compile_features(RibGeometry PUBLIC cxx_std_17)
 target_compile_definitions(RibGeometry PUBLIC WELD_SEARCH_STATIC)
-target_compile_options(RibGeometry PRIVATE /arch:AVX /utf-8 /bigobj)
+target_compile_options(RibGeometry PRIVATE /arch:AVX /utf-8 /bigobj /MP3)
 target_include_directories(RibGeometry PUBLIC include "${JSON_INCLUDE_DIR}")
 target_link_libraries(RibGeometry PUBLIC Qt6::Core ${PCL_LIBRARIES}
     VTK::GUISupportQt VTK::RenderingOpenGL2 VTK::InteractionStyle)
