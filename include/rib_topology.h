@@ -57,6 +57,9 @@ struct Policy {
     double sideMargin = 0.12;      // 双侧有效弧长覆盖率的最小差值
     double approachOffset = 20;    // 工件侧斜进退枪的水平退让量与抬高量，mm，仅用于离线草案
     double transferClearance = 50; // 离线转移平面高于场景最高观测点的距离，mm
+    // 排序以转移距离为主。对称换侧和同板双面平衡的偏好按工件跨度折算，0 关闭。
+    double balanceWeight = 0.08;
+    double accessRadius = 4;  // 进退枪中心线周围的点云复核半径，mm，不代表焊枪外形
     double sidePitch = 10;         // 径向截面沿弧长分格，mm
     double sideQuantile = 0.75;    // 宽点带中的目标侧分位数
     double sideTail = 0.90;        // 同角度另一侧观测的判别分位数
@@ -112,6 +115,9 @@ void prepareStraightJobs(const Scene& scene,Result& result,const Policy& policy)
 void prepareArcJobs(Result& result,const Policy& policy,int& serial);
 // 在选择过滤和手眼变换之前，用完整场景判定端点接触。导出时按最终走向交换两端标志。
 void markContacts(const Scene& scene,const Result& result,const Policy& policy,nlohmann::json& plan);
+// 勾选完成后在相机系统一排序，再按相同顺序变换到基坐标系。
+bool scheduleWelds(nlohmann::json& plan,const Scene& scene,const Policy& policy = {});
+bool orderArcDetails(nlohmann::json& arcs,const nlohmann::json& scheduled);
 bool buildWeldingPath(const nlohmann::json& selected,nlohmann::json& output,
                       const nlohmann::json* linearPlan=nullptr);
 bool legacyExecutable(const nlohmann::json& execution);

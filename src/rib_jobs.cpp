@@ -618,22 +618,23 @@ try {
             {"angle_deg",{angle}},{"start_angle",{head}},{"end_angle",{tail}}});
         return true;
     };
-    for (const auto& s:steps) if (s.at("type")!="arc") {
-        if (linearPlan) {
-            if (!linear.emplace(s.at("seam_id").get<int>(),&s).second) return false;
-        } else if (!append(s,s,nullptr)) return false;
-    }
+    // 旧规划器仅提供实际走向和角度。按本次选中路径的顺序取回，不能让它重新排列任务。
     if (linearPlan) {
         if (!linearPlan->at("path").is_array()) return false;
-        for (const auto& row:linearPlan->at("path")) {
-            auto it=linear.find(row.at("seam_id").get<int>());
-            if (it==linear.end() || !append(*it->second,*it->second,&row)) return false;
-            linear.erase(it);
-        }
-        if (!linear.empty()) return false;
+        for (const auto& row:linearPlan->at("path"))
+            if (!linear.emplace(row.at("seam_id").get<int>(),&row).second) return false;
     }
-    for (size_t i=0;i<steps.size();++i) if (steps[i].at("type")=="arc") {
+    // 只强制立焊在先，后续直线、圆弧保留联合规划器给定的相对顺序。
+    for (bool vertical:{true,false}) for (size_t i=0;i<steps.size();++i) {
         const auto& first=steps[i];
+        if ((first.at("type")=="vertical")!=vertical) continue;
+        if (first.at("type")!="arc") {
+            auto it=linear.find(first.at("seam_id").get<int>());
+            if (linearPlan && it==linear.end()) return false;
+            if (!append(first,first,linearPlan?it->second:nullptr)) return false;
+            if (linearPlan) linear.erase(it);
+            continue;
+        }
         if (!first.at("new_interval").get<bool>()) return false;
         while (i+1<steps.size() && steps[i+1].at("seam_id")==first.at("seam_id")) {
             const auto& next=steps[i+1];
@@ -644,6 +645,7 @@ try {
         }
         if (!append(first,steps[i],nullptr)) return false;
     }
+    if (!linear.empty()) return false;
     output={{"path",std::move(path)}};
     return true;
 } catch (const std::exception&) {return false;}
@@ -656,6 +658,18 @@ bool legacyExecutable(const Json& execution)
         if (!row.contains("weld_position")) return false;
         const auto& pos=row.at("weld_position");
         if (pos!=Json::array({0}) && pos!=Json::array({1})) return false;
+        if (!row.contains("seam_id") || !row.at("seam_id").is_number_integer()) return false;
+        for (const char* key:{"start_point","end_point","direction","angle_deg","start_angle","end_angle"}) {
+            if (!row.contains(key)) return false;
+            const auto& a=row.at(key);
+            const size_t count=std::string(key).find("angle")==std::string::npos?3:1;
+            if (!a.is_array() || a.size()!=count) return false;
+            for (const auto& v:a) if (!v.is_number() || !std::isfinite(v.get<float>())) return false;
+        }
+        for (const char* flag:{"start_angle","end_angle"})
+            if (row.at(flag)!=Json::array({0}) && row.at(flag)!=Json::array({1})) return false;
+        if (std::abs(row.at("angle_deg").at(0).get<double>())>360.001 ||
+            std::abs(xyz(row.at("direction")).norm()-1.)>1e-4) return false;
     }
     return true;
 }

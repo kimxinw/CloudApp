@@ -38,6 +38,7 @@ SOURCES += \
     src/rib_arcs.cpp \
     src/arc_projection.cpp \
     src/rib_continuity.cpp \
+    src/rib_sequence.cpp \
     src/rib_jobs.cpp \
     src/rib_alignment.cpp \
     src/rib_topology.cpp \
@@ -53,6 +54,7 @@ HEADERS += \
     include/importreconstructiondialog.h \
     include/pointcloudreconstructionservice.h \
     include/reconstructionrequest.h \
+    include/weld_targets.h \
     include/rib_topology.h \
     include/weld_search.h \
     include/weld_search_global.h

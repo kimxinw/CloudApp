@@ -32,6 +32,7 @@
 #include <limits>
 #include <QApplication>
 #include <QFutureWatcher>
+#include "weld_targets.h"
 
 bool camera_is_Init=false;
 bool camera_is_open=false;
@@ -2764,9 +2765,13 @@ void OpenCVSet::on_pushButton_26_clicked()
     auto fullPlan=hasScene?rib::allPaths(scene,result,policy,approvals):
         nlohmann::json{{"frame","aligned_xy"},{"unit","mm"},{"offline_only",true}};
     if (hasScene) rib::markContacts(scene,result,policy,fullPlan);
+    // 只对本次确认的任务规划一次。标定、旧规划器重排均不得改变这份编号顺序。
+    auto cameraSelection=ds.selectedPlan(fullPlan);
+    const bool scheduled=rib::scheduleWelds(cameraSelection,scene,policy);
+    auto selected=cameraSelection;
     auto report=fullPlan;
-    const bool calibrated=hasScene && transformPlanToBase(calibrator,report);
-    auto selected=ds.selectedPlan(report);
+    const bool calibrated=scheduled && hasScene && transformPlanToBase(calibrator,selected);
+    if (calibrated) transformPlanToBase(calibrator,report);
     const auto selectionId=QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
     selected["selection_id"]=selectionId;
     report["selection_id"]=selectionId;
@@ -2776,9 +2781,21 @@ void OpenCVSet::on_pushButton_26_clicked()
     }
     addlog(QString("已选 %1 条，离线规划 %2 段，保存至 weldseam/selected_path.json")
            .arg(selected.at("selected_ids").size()).arg(selected.at("path").size()));
+    if (!scheduled) {
+        addlog("排序或转移高度校验失败，已记录勾选，未生成本轮执行文件");
+        return;
+    }
+    if (selected.contains("sequence")) {
+        const auto& summary=selected.at("sequence");
+        addlog(QString("立焊优先，直线与圆弧联合排序，预计焊缝间转移距离 %1 → %2 mm")
+            .arg(summary.at("baseline_mm").get<double>(),0,'f',1)
+            .arg(summary.at("transfer_mm").get<double>(),0,'f',1));
+        if (!summary.at("access_review_ids").empty())
+            addlog("进退枪通道附近存在点云，请复核焊缝 "+QString::fromStdString(summary.at("access_review_ids").dump()));
+    }
     // 无标定时也能核对八字段文件。相机坐标绝不放到机器人读取的目录。
     nlohmann::json preview;
-    if (!rib::buildWeldingPath(ds.selectedPlan(fullPlan),preview) ||
+    if (!rib::buildWeldingPath(cameraSelection,preview) ||
         !QDir().mkpath("weldseam/preview") ||
         !rib::savePlan("weldseam/preview/welding_path.json",preview)) {
         addlog("无法生成相机坐标系焊缝预览文件");
@@ -2790,7 +2807,11 @@ void OpenCVSet::on_pushButton_26_clicked()
         return;
     }
     auto arcPlan=rib::arcPath(result,measured,approvals);
-    if (!arcPlan.at("path").empty()) transformPlanToBase(calibrator,arcPlan);
+    if (!rib::orderArcDetails(arcPlan,cameraSelection) ||
+        (calibrated && !arcPlan.at("path").empty() && !transformPlanToBase(calibrator,arcPlan))) {
+        addlog("圆弧插补段与当前选择无法对应，未生成执行文件");
+        return;
+    }
     arcPlan["selection_id"]=selectionId;
     if (!rib::savePlan("weldseam/all_path.json",report) ||
         !rib::savePlan("weldseam/arc_path.json",arcPlan)) {
@@ -3711,18 +3732,6 @@ void OpenCVSet::on_pushButton_33_clicked()
 
 
 
-// 定义焊缝路径结构体
-struct SeamPath {
-    int seam_id;
-    std::vector<double> start_point;  // [x, y, z]
-    std::vector<double> end_point;    // [x, y, z]
-    std::vector<double> direction;    // [dx, dy, dz]
-    std::vector<int> weld_position;       // ✅
-    std::vector<float> angle_deg;         // ✅
-    std::vector<int> start_angle;         // ✅
-    std::vector<int> end_angle;
-};
-
 // 定义完整数据
 struct PathData {
     std::vector<SeamPath> path;
@@ -3736,6 +3745,7 @@ bool robot_is_moving=false;
 
 void OpenCVSet::on_pushButton_40_clicked()
 {
+    if (robot_is_moving) {addlog("上一批焊缝仍在执行或预检");return;}
     if(!robot_is_connect)
     {
         addlog("机械臂未连接");
@@ -3762,7 +3772,7 @@ void OpenCVSet::on_pushButton_40_clicked()
         }
     }
     if (!rib::legacyExecutable(data2)) {
-        addlog("当前路径含圆弧焊或未知类型，旧执行器仅支持平焊和立焊，整批未发送");
+        addlog("路径含圆弧焊或字段无效，旧执行器仅支持直线平焊和立焊，整批未发送");
         return;
     }
     PathData data = data2.get<PathData>();
@@ -3776,73 +3786,51 @@ void OpenCVSet::on_pushButton_40_clicked()
         robot_is_moving=false;
     });
 
-    QFuture<void> future = QtConcurrent::run([this,data]() {
-        for(int i=0;i<data.path.size();i++)
-        {
-            ClearBuffer(connectID);
-            robot_is_moving=true;
+    QFuture<void> future = QtConcurrent::run([this,data,connection=connectID]() {
+        auto logResult=[this](const QString& message) {
+            QMetaObject::invokeMethod(this,[this,message]() {addlog(message);},Qt::QueuedConnection);
+        };
+        // 在清缓冲区、写变量、启动作业之前，用当前工具、用户坐标系及计划外部轴检查整批目标。
+        unsigned char toolNo=0,userNo=0;
+        RPY tool{},user{};
+        float joints[12]{};
+        if (ReadCurToolNumAndCurUserNum(&toolNo,&userNo,connection)!=0 ||
+            ReadTool(toolNo,tool.px,tool.py,tool.pz,tool.rx,tool.ry,tool.rz,connection)!=0 ||
+            ReadUserCoord_RPY(userNo,&user,connection)!=0 || ReadJoint(joints,8,connection)!=0) {
+            logResult("无法读取工具、用户坐标系或关节，可达性预检失败，整批未发送");
+            return;
+        }
+        WeldBatch batch;
+        if (!prepareWeldBatch(data.path,batch,[&](int id,const WeldTarget& target) {
+            joints[6]=target.axes[0];
+            joints[7]=target.axes[1];
+            int reachable=0;
+            const int code=JudgePos(target.pose,tool,user,joints,reachable,connection);
+            if (code==0 && reachable==1) return true;
+            logResult(QString("焊缝 %1 的 P%2 未通过可达性预检（返回码 %3，结果 %4）")
+                .arg(id).arg(target.number).arg(code).arg(reachable));
+            return false;
+        })) {
+            logResult("焊缝目标点预检失败，整批未发送");
+            return;
+        }
+        for (size_t i=0;i<data.path.size();++i) {
+            if (connection!=connectID || !robot_is_connect || ClearBuffer(connection)!=0) {
+                logResult("连接发生变化或清空缓冲区失败，已停止发送");
+                return;
+            }
+            auto sendTargets=[&]() {
+                for (auto& target:batch[i]) {
+                    if (WriteUserVarRPYS(target.number,target.pose,target.axes.data(),2,connection)!=0) {
+                        logResult(QString("焊缝 %1 写入 P%2 失败，未启动本条作业").arg(data.path[i].seam_id).arg(target.number));
+                        return false;
+                    }
+                    Sleep(200);
+                }
+                return true;
+            };
             if(data.path[i].weld_position[0]==0)
             {
-                RPY start_safe;
-                start_safe.px=data.path[i].end_point[0]+20*data.path[i].direction[1];
-                start_safe.py=data.path[i].end_point[1]-20*data.path[i].direction[0];
-                start_safe.pz=data.path[i].end_point[2]+130;
-                start_safe.rx=-45.0;
-                start_safe.ry=-6.0;
-                start_safe.rz= atan2(-data.path[i].direction[1], -data.path[i].direction[0])* 180.0 / M_PI;
-                if(start_safe.rz<0)
-                {
-                    start_safe.rz+=360;
-                }
-                float exAxis[6] = {-start_safe.py+400,284.358,0, 0,0,0};
-
-                RPY start_safe2;
-                start_safe2.px=start_safe.px-40*data.path[i].direction[0];
-                start_safe2.py=start_safe.py-40*data.path[i].direction[1];
-                start_safe2.pz=start_safe.pz;
-                start_safe2.rx=-45.0;
-                start_safe2.ry=-6.0;
-                start_safe2.rz= start_safe.rz;
-                if(start_safe2.rz<0)
-                {
-                    start_safe2.rz+=360;
-                }
-                float exAxis_2[6] = {-start_safe2.py+400,284.358,0, 0,0,0};
-
-
-                RPY start;
-                start.px=start_safe.px+data.path[i].direction[0]*100;
-                start.py=start_safe.py+data.path[i].direction[1]*100;
-                start.pz=start_safe.pz;
-                start.rx=start_safe.rx;
-                start.ry=start_safe.ry;
-                start.rz=start_safe.rz;
-                float exAxis1[6]= {-start_safe.py+400,284.358,0, 0,0,0};
-
-                RPY end;
-                end.px=data.path[i].start_point[0];
-                end.py=data.path[i].start_point[1];
-                end.pz=data.path[i].start_point[2]+40;
-                end.rx=-45.0;
-                end.ry=-6.0;
-                end.rz=atan2(-data.path[i].direction[1], -data.path[i].direction[0])* 180.0 / M_PI;
-                if(end.rz<0)
-                {
-                    end.rz+=360;
-                }
-                float exAxis2[6] = {-end.py+400,284.358,0,0,0,0};
-
-
-                RPY end_safe;
-                end_safe.px=data.path[i].start_point[0]+20*data.path[i].direction[1];
-                end_safe.py=data.path[i].start_point[1]-20*data.path[i].direction[0];
-                end_safe.pz=data.path[i].start_point[2]+200;
-                end_safe.rx=-45.0;
-                end_safe.ry=-6.0;
-                end_safe.rz=end.rz;
-                float exAxis3[6] = {-end.py+400,284.358,0,0,0,0};
-
-
                 float X = -4*data.path[i].direction[1];
                 float Y = 4*data.path[i].direction[0];
                 float Z = 0;
@@ -3851,72 +3839,60 @@ void OpenCVSet::on_pushButton_40_clicked()
                 float Y2 = 70*data.path[i].direction[1];
                 float Z2 = 70*data.path[i].direction[2];
                 //起终点类型
-                qDebug()<<1;
                 int start_type=data.path[i].end_angle[0];
                 int end_type=data.path[i].start_angle[0];
-                qDebug()<<2;
-                WriteUserVarFLOAT (1,X,connectID);
+                if (WriteUserVarFLOAT (1,X,connection)!=0) {logResult("作业参数写入失败");return;}
                 Sleep(200);
-                WriteUserVarFLOAT (2,Y,connectID);
+                if (WriteUserVarFLOAT (2,Y,connection)!=0) {logResult("作业参数写入失败");return;}
                 Sleep(200);
-                WriteUserVarFLOAT (3,Z,connectID);
+                if (WriteUserVarFLOAT (3,Z,connection)!=0) {logResult("作业参数写入失败");return;}
                 Sleep(200);
-                WriteUserVarFLOAT (4,X2,connectID);
+                if (WriteUserVarFLOAT (4,X2,connection)!=0) {logResult("作业参数写入失败");return;}
                 Sleep(200);
-                WriteUserVarFLOAT (5,Y2,connectID);
+                if (WriteUserVarFLOAT (5,Y2,connection)!=0) {logResult("作业参数写入失败");return;}
                 Sleep(200);
-                WriteUserVarFLOAT (6,Z2,connectID);
+                if (WriteUserVarFLOAT (6,Z2,connection)!=0) {logResult("作业参数写入失败");return;}
                 Sleep(200);
-                WriteUserVarINT (1,start_type,connectID);
+                if (WriteUserVarINT (1,start_type,connection)!=0) {logResult("作业参数写入失败");return;}
                 Sleep(200);
-                WriteUserVarINT (2,end_type,connectID);
+                if (WriteUserVarINT (2,end_type,connection)!=0) {logResult("作业参数写入失败");return;}
                 Sleep(200);
-                WriteUserVarRPYS(11,start_safe,exAxis,2,connectID);
-                Sleep(200);
-                WriteUserVarRPYS(12,start,exAxis1,2,connectID);
-                Sleep(200);
-                WriteUserVarRPYS(13,end,exAxis2,2,connectID);
-                Sleep(200);
-                WriteUserVarRPYS(14,end_safe,exAxis3,2,connectID);
-                Sleep(200);
-                WriteUserVarRPYS(10,start_safe2,exAxis_2,2,connectID);
-                addlog("点位添加成功");
+                if (!sendTargets()) return;
+                logResult("点位添加成功");
 
                 char jobName[] = "WELDSEAM";
-                int errorCode2 = OpenJob(jobName,connectID);
-                addlog(QString::number(errorCode2));
+                int errorCode2 = OpenJob(jobName,connection);
+                logResult(QString::number(errorCode2));
                 if (errorCode2 != 0)
                 {
-                    addlog("平焊程序未打开");
+                    logResult("平焊程序未打开");
                     return;
                 }
                 Sleep(1000);
-                int res = Send_Start (connectID);
+                int res = Send_Start (connection);
                 if(res!=0)
                 {
-                    addlog("工作命令发送失败");
+                    logResult("工作命令发送失败");
                     return;
                 }
                 Sleep(1000);
-                while(robot_is_moving)
+                while (true)
                 {
-                    JobInfo *jobinfo = new JobInfo;
-                    ReadCurJobInfo(jobinfo, connectID);
-                    if(jobinfo->status == 0)
+                    JobInfo jobinfo{};
+                    if (ReadCurJobInfo(&jobinfo,connection)!=0) {logResult("读取作业状态失败");return;}
+                    if(jobinfo.status == 0)
                     {
-                        addlog("运行完成");
-                        robot_is_moving=false;
+                        logResult("运行完成");
+                        break;
                     }
-                    else if(jobinfo->status == 1)
+                    else if(jobinfo.status == 1)
                     {
-                        addlog("运行暂停");
-                        robot_is_moving=false;
+                        logResult("运行暂停");
                         return;
                     }
-                    else if(jobinfo->status == 3)
+                    else if(jobinfo.status == 3)
                     {
-                        addlog("运行出错");
-                        robot_is_moving=false;
+                        logResult("运行出错");
                         return;
                     }
                     Sleep(1000);
@@ -3931,129 +3907,46 @@ void OpenCVSet::on_pushButton_40_clicked()
                 double dx = -neg_dx;        // = data.path[i].direction[0]
                 double dy = -neg_dy;        // = data.path[i].direction[1]
 
-                RPY P_safe;
-                P_safe.px=data.path[i].start_point[0]+20*dy;
-                P_safe.py=data.path[i].start_point[1]-20*dx;
-                P_safe.pz=data.path[i].start_point[2]+200;
-                P_safe.rx=-45.0;
-                P_safe.ry=0.0;
-                P_safe.rz= data.path[i].angle_deg[0];
-                float exAxis[6] = {-P_safe.py+400,284.358,0, 0,0,0};
-
-
-                RPY P21;
-                P21.px=data.path[i].start_point[0]+15*dy;
-                P21.py=data.path[i].start_point[1]-15*dx;
-                P21.pz=data.path[i].start_point[2]+100;
-                P21.rx=-45.0;
-                P21.ry=0.0;
-                P21.rz= data.path[i].angle_deg[0]+45;
-                float exAxis1[6] = {-P21.py+400,284.358,0, 0,0,0};
-
-                RPY P22;
-                int a = data.path[i].angle_deg[0];
-                int kx, ky;
-                if ((a > 90 && a <= 180) || (a > -180 && a <= -90)) {
-                    kx = 40;
-                    ky = 15;
-                } else {
-                    kx = 15;
-                    ky = 40;
-                }
-                P22.px = data.path[i].start_point[0] + ky * dy;
-                P22.py = data.path[i].start_point[1] - kx * dx;
-                P22.pz = data.path[i].start_point[2] + 100;
-                P22.rx = -45.0;
-                P22.ry = 0.0;
-                P22.rz = data.path[i].angle_deg[0]+45;
-                float exAxis2[6] = {-P22.py + 400, 284.358, 0, 0, 0, 0};
-
-
-                RPY P23;
-                int kx2, ky2;
-                if ((a > 90 && a <= 180) || (a > -180 && a <= -90)) {
-                    kx2 = 20;
-                    ky2 = 150;
-                } else {
-                    kx2 = 150;
-                    ky2 = 20;
-                }
-                P23.px = data.path[i].start_point[0] + ky2 * dy;
-                P23.py = data.path[i].start_point[1] - kx2 * dx;
-                P23.pz = data.path[i].start_point[2] + 100;
-                P23.rx = -45.0;
-                P23.ry = 0.0;
-                P23.rz = data.path[i].angle_deg[0] - 45;
-                float exAxis3[6] = {-P23.py + 400, 284.358, 0, 0, 0, 0};
-
-
-                RPY P24;
-                int kx3, ky3;
-                if ((a > 90 && a <= 180) || (a > -180 && a <= -90)) {
-                    kx3 = 20;
-                    ky3 = 180;
-                } else {
-                    kx3 = 180;
-                    ky3 = 20;
-                }
-                P24.px = data.path[i].start_point[0] + ky3 * dy;
-                P24.py = data.path[i].start_point[1] - kx3 * dx;
-                P24.pz = data.path[i].start_point[2] + 100;
-                P24.rx = -45.0;
-                P24.ry = 0.0;
-                P24.rz = data.path[i].angle_deg[0] - 45;
-                float exAxis4[6] = {-P24.py + 400, 284.358, 0, 0, 0, 0};
-
-                WriteUserVarFLOAT (1,dy*4,connectID);
+                if (WriteUserVarFLOAT (1,dy*4,connection)!=0) {logResult("作业参数写入失败");return;}
                 Sleep(200);
-                WriteUserVarFLOAT (2,-dx*4,connectID);
+                if (WriteUserVarFLOAT (2,-dx*4,connection)!=0) {logResult("作业参数写入失败");return;}
                 Sleep(200);
-                WriteUserVarRPYS(20,P_safe,exAxis,2,connectID);
-                Sleep(200);
-                WriteUserVarRPYS(21,P21,exAxis1,2,connectID);
-                Sleep(200);
-                WriteUserVarRPYS(22,P22,exAxis2,2,connectID);
-                Sleep(200);
-                WriteUserVarRPYS(23,P23,exAxis3,2,connectID);
-                Sleep(200);
-                WriteUserVarRPYS(24,P24,exAxis4,2,connectID);
-                addlog("立焊点位添加成功");
+                if (!sendTargets()) return;
+                logResult("立焊点位添加成功");
 
                 char jobName[] = "WELDSEAM_L";
-                int errorCode2 = OpenJob(jobName,connectID);
-                addlog(QString::number(errorCode2));
+                int errorCode2 = OpenJob(jobName,connection);
+                logResult(QString::number(errorCode2));
                 if (errorCode2 != 0)
                 {
-                    addlog("立焊程序未打开");
+                    logResult("立焊程序未打开");
                     return;
                 }
                 Sleep(1000);
-                int res = Send_Start (connectID);
+                int res = Send_Start (connection);
                 if(res!=0)
                 {
-                    addlog("工作命令发送失败");
+                    logResult("工作命令发送失败");
                     return;
                 }
                 Sleep(1000);
-                while(robot_is_moving)
+                while (true)
                 {
-                    JobInfo *jobinfo = new JobInfo;
-                    ReadCurJobInfo(jobinfo, connectID);
-                    if(jobinfo->status == 0)
+                    JobInfo jobinfo{};
+                    if (ReadCurJobInfo(&jobinfo,connection)!=0) {logResult("读取作业状态失败");return;}
+                    if(jobinfo.status == 0)
                     {
-                        addlog("运行完成");
-                        robot_is_moving=false;
+                        logResult("运行完成");
+                        break;
                     }
-                    else if(jobinfo->status == 1)
+                    else if(jobinfo.status == 1)
                     {
-                        addlog("运行暂停");
-                        robot_is_moving=false;
+                        logResult("运行暂停");
                         return;
                     }
-                    else if(jobinfo->status == 3)
+                    else if(jobinfo.status == 3)
                     {
-                        addlog("运行出错");
-                        robot_is_moving=false;
+                        logResult("运行出错");
                         return;
                     }
                     Sleep(2000);
@@ -4061,6 +3954,7 @@ void OpenCVSet::on_pushButton_40_clicked()
             }
         }
     });
+    watcher->setFuture(future);
 }
 
 // 作业状态
