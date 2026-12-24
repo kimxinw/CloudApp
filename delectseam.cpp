@@ -125,6 +125,17 @@ QString coords(QPointF p,QString h={})
     if (!h.isEmpty()) text+=", "+h;
     return "("+text+")";
 }
+QString baseCoords(QPointF p,const Json& row,int end)
+{
+    if (!row.contains("base_height_mm")) return coords(p);
+    return coords(p,QString::number(row.at("base_height_mm")[end].get<double>(),'f',1));
+}
+QString baseDetails(const Json& row)
+{
+    if (!row.contains("local_base")) return {};
+    auto source=[&](int end) {return row.at("local_base")[end].get<bool>()?"局部拟合":"全局底板";};
+    return QString("\n起点高度取自%1，终点高度取自%2").arg(source(0)).arg(source(1));
+}
 QPolygonF polygon(const Arc2D& arc)
 {
     QPolygonF curve;
@@ -226,8 +237,10 @@ void DelectSeam::setCandidates(const rib::Result& result,const QPolygonF& bounda
             }
         }
         flatNumbers_[i]=label.toInt();
-        add(TaskType::FlatSeam,flatChoices_.size(),{label,"直线平焊",coords(line.p1()),coords(line.p2())},
-            e.rib.review,path,tip);
+        const Json empty;
+        const auto& levels=path?g.at("seams").at(i):empty;
+        add(TaskType::FlatSeam,flatChoices_.size(),{label,"直线平焊",baseCoords(line.p1(),levels,0),baseCoords(line.p2(),levels,1)},
+            e.rib.review,path,tip+baseDetails(levels));
         flatChoices_.append(FlatChoice{line,i});
     }
     // 用另一面在当前线段中点处的投影判断物理侧别，避免受焊接方向翻转影响。
@@ -273,7 +286,8 @@ void DelectSeam::setCandidates(const rib::Result& result,const QPolygonF& bounda
             c.details+=QString("\n%1  %2 → %3").arg(!fallback && span.at("source")=="projected"?"选侧拟合":"投影轮廓",
                 coords(xy(span.at("start"))),coords(xy(span.at("end"))));
         if (!c.available) c.details+="\n仅有结构轮廓";
-        add(TaskType::Arc,i,{id,"圆弧平焊",coords(c.outline.first()),coords(c.outline.last())},
+        c.details+=baseDetails(row);
+        add(TaskType::Arc,i,{id,"圆弧平焊",baseCoords(c.outline.first(),row,0),baseCoords(c.outline.last(),row,1)},
             a.rib.review || c.projected,c.available,c.details);
         arcChoices_.append(c);
     }
@@ -309,6 +323,10 @@ void DelectSeam::setCandidates(const rib::Result& result,const QPolygonF& bounda
         else if (t.at("height_observation")!=i+1)
             tip+=QString(" · 高度参考 %1").arg(number(t.at("height_observation").get<int>()));
         auto end=[&](int k){ return coords(p,path?QString::number(t.at("height_mm").at(k).get<double>(),'f',1):QString("—")); };
+        if (t.value("base_contact",false))
+            tip+=QString("\n起点与平焊交点共用%1高度，原始可见下限 %2 mm")
+                .arg(t.at("local_base").get<bool>()?"局部底板":"全局底板")
+                .arg(t.at("observed_height_mm")[0].get<double>(),0,'f',1);
         if (t.value("corrected_face",false)) tip+=" · 已按主板接触面校正";
         auto* item=add(TaskType::VerticalSeam,i,{id,"立焊",end(0),end(1)},true,path,tip);
         item->setData(0,CorrectedFaceRole,t.value("corrected_face",false));

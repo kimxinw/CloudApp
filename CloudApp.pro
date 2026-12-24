@@ -34,6 +34,7 @@ SOURCES += \
     src/importreconstructiondialog.cpp \
     src/imagewriter.cpp \
     src/pointcloudreconstructionservice.cpp \
+    src/rib_surface.cpp \
     src/rib_scene.cpp \
     src/rib_arcs.cpp \
     src/arc_projection.cpp \

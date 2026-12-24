@@ -54,6 +54,7 @@ struct RibTag {
 
 struct WeldSeam2D {
     RibTag rib;
+    double startHeight=0, endHeight=0; // 相对全局底板的有符号高度，沿对齐坐标系 -Z 为正
     std::vector<Point2D> joints; // 实际相邻的 T / L 节点，排除投影交叉和孔边
     Line2D line;
     Point2D start;

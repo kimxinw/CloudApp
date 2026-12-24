@@ -669,8 +669,9 @@ void prepareStraightJobs(const Scene& scene,Result& result,const Policy& cfg)
             rows[i]["covered_by"].push_back(j+1);
         }
     }
-    syncVerticalPaths(scene,result);
     prepareArcJobs(result,cfg,serial);
+    fitBaseSurface(scene,result,cfg);
+    syncVerticalPaths(scene,result);
     auto& vertical=g.at("vertical_tasks");
     for (auto& task:vertical) task["seam_id"]=++serial;
     for (auto& t:pending) {

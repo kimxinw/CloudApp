@@ -404,8 +404,8 @@ Json allPaths(const Scene& scene,const Result& result,const Policy& cfg,
         step["start_point"]=frame.coordinates(a,low);
         step["end_point"]=frame.coordinates(b,high);
         step["approach_point"]=frame.coordinates(a+delta,lift);
-        step["lead_in_point"]=frame.coordinates(a+delta,vertical?low:cfg.approachOffset);
-        step["lead_out_point"]=frame.coordinates(b+delta,vertical?high:cfg.approachOffset);
+        step["lead_in_point"]=frame.coordinates(a+delta,vertical?low:low+cfg.approachOffset);
+        step["lead_out_point"]=frame.coordinates(b+delta,vertical?high:high+cfg.approachOffset);
         step["retract_point"]=frame.coordinates(b+delta,lift);
         step["interval_id"]=path.size()+1;
         step["new_interval"]=true;
@@ -431,7 +431,9 @@ Json allPaths(const Scene& scene,const Result& result,const Policy& cfg,
         for (int id:ids) {
             const auto& e=result.seams[id];
             V a=point(e.start),b=point(e.end);
-            if ((b-a).dot(d)<0) std::swap(a,b);
+            double ha=e.startHeight,hb=e.endHeight;
+            const bool reverse=(b-a).dot(d)<0;
+            if (reverse) {std::swap(a,b);std::swap(ha,hb);}
             V delta=V::Zero();
             // 短段与整条对面有轻微夹角时，远端中点可能落在短段延长线的错误一侧。
             // 取纵向重叠最长的一对，在重叠区中央求两线的有符号间距。
@@ -465,7 +467,12 @@ Json allPaths(const Scene& scene,const Result& result,const Policy& cfg,
             }
             if (row.contains("projection_joins")) task["projection_joins"]=row.at("projection_joins");
             if (row.contains("sources")) task["sources"]=row.at("sources");
-            append(std::move(task),a,b,0,0,delta,false);
+            if (row.contains("local_base")) {
+                task["base_height_mm"]={ha,hb};
+                task["local_base"]=row.at("local_base");
+                if (reverse) std::swap(task["local_base"][0],task["local_base"][1]);
+            }
+            append(std::move(task),a,b,ha,hb,delta,false);
         }
     }
     std::multimap<int,const Json*> byJoint;
@@ -475,7 +482,8 @@ Json allPaths(const Scene& scene,const Result& result,const Policy& cfg,
         const V p=xy(t.at("xy"));
         Json step={{"type","vertical"},{"id",t.at("id")},{"joint_id",entry.first},{"side",t.at("side")},
             {"height_observation",t.at("height_observation")},{"requires_review",true}};
-        if (t.contains("flat_ids")) step["flat_ids"]=t.at("flat_ids");
+        for (auto key:{"flat_ids","observed_height_mm","height_mm","base_contact","local_base"})
+            if (t.contains(key)) step[key]=t.at(key);
         if (t.value("corrected_face",false)) step["corrected_face"]=true;
         if (t.contains("seam_id")) step["seam_id"]=t.at("seam_id");
         if (t.value("inferred",false)) step["inferred"]=true;
@@ -565,7 +573,7 @@ void markContacts(const Scene& scene,const Result& result,const Policy& cfg,Json
             }
             return false;
         };
-        step["start_contact"]=contact(a);
+        step["start_contact"]=step.value("base_contact",false) || contact(a);
         step["end_contact"]=contact(b);
     }
 }
@@ -594,7 +602,11 @@ try {
             const double same=std::max((a-original).norm(),(b-finish).norm());
             const double reversed=std::max((a-finish).norm(),(b-original).norm());
             if (std::min(same,reversed)>.01) return false;
-            if (reversed<same) std::swap(head,tail);
+            if (reversed<same) {
+                // 旧规划器按坐标 Z 升序排列立焊。坐标系可能翻转，已确认的底板端必须仍为起点。
+                if (code==1 && s.value("base_contact",false)) std::swap(a,b);
+                else std::swap(head,tail);
+            }
         }
         P direction=b-a;
         if (code==2) {

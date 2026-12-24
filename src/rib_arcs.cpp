@@ -1042,6 +1042,7 @@ Json arcPath(const Result& result,const std::vector<int>& selected,
                 {"start_point",back(path.getPointAtAngle(lo))},
                 {"middle_point",back(path.getPointAtAngle((lo+hi)/2))},
                 {"end_point",back(path.getPointAtAngle(hi))},{"sweep_rad",hi-lo}});
+            correctArcHeight(result,path,lo,hi,rotation,z0,plan["path"].back());
             if (jobs) {
                 auto& step=plan["path"].back();
                 step["seam_id"]=result.arcJobs[index].seamId;
@@ -1094,7 +1095,9 @@ Json arcPath(const Result& result,const std::vector<int>& selected,
                 };
                 const P enter=flank(span.start_angle),leave=flank(span.end_angle);
                 path[first]["approach_point"]=back(enter,lift);
-                path[first]["lead_in_point"]=back(enter,offset);
+                const double h0=path[first].contains("base_height_mm")?path[first].at("base_height_mm").front().get<double>():0;
+                const double h1=path.back().contains("base_height_mm")?path.back().at("base_height_mm").back().get<double>():0;
+                path[first]["lead_in_point"]=back(enter,offset+h0);
                 move(first,"transfer","approach_point",false);
                 move(first,"descend","lead_in_point",false);
                 move(first,"approach","start_point",false);
@@ -1106,7 +1109,7 @@ Json arcPath(const Result& result,const std::vector<int>& selected,
                     move(k,"circular","end_point",true);
                     moves.back()["via"]="middle_point";
                 }
-                path.back()["lead_out_point"]=back(leave,offset);
+                path.back()["lead_out_point"]=back(leave,offset+h1);
                 path.back()["retract_point"]=back(leave,lift);
                 move(path.size()-1,"depart","lead_out_point",false);
                 move(path.size()-1,"retract","retract_point",false);

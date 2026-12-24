@@ -45,7 +45,7 @@
       <item>
        <widget class="QLabel" name="selection_hint">
         <property name="text">
-         <string>底板坐标 (X, Y)，立焊另列高度 H，单位 mm。双击行放大。</string>
+         <string>底板坐标 (X, Y, H)，H 为相对全局底板的高度，单位 mm。双击行放大。</string>
         </property>
         <property name="wordWrap">
          <bool>true</bool>

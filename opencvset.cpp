@@ -2849,28 +2849,30 @@ void OpenCVSet::on_pushButton_26_clicked()
         for (const auto& group:result3d.grouped_seams)
             for (const auto& seam:group) drawLine(seam);
         for (const auto& seam:result3d.vertical_seams) drawLine(seam);
-        const auto rotation=Eigen::AngleAxisf(-scene.angle,scene.axis.normalized()).toRotationMatrix();
+        // 按本轮相机系三点圆弧绘制，不能重新投到全局 z0 平面。
         int shape=0;
-        for (int id:arcIds) {
-            auto drawSpan=[&](const Arc2D& span,bool projected) {
-                auto sample=[&](double t) {
-                    Point2D p=span.getPointAtAngle(t);
-                    Eigen::Vector3f q=rotation*Eigen::Vector3f(float(p.x),float(p.y),scene.z0);
-                    return pcl::PointXYZ(q.x(),q.y(),q.z());
-                };
-                auto last=sample(span.start_angle);
-                int steps=std::max(2,int(std::ceil(span.getArcLength()/5.)));
-                for (int j=1;j<=steps;++j) {
-                    auto next=sample(span.start_angle+(span.end_angle-span.start_angle)*j/steps);
-                    const auto shapeId="arc_"+std::to_string(shape++);
-                    viewer->addLine(last,next,projected?1.:0.,projected?0.55:0.85,0.,shapeId);
-                    viewer->setShapeRenderingProperties(pcl::visualization::PCL_VISUALIZER_LINE_WIDTH,3,shapeId);
-                    last=next;
-                }
+        for (const auto& step:cameraSelection.at("path")) if (step.at("type")=="arc") {
+            auto xyz=[&](const char* name) {
+                const auto& v=step.at(name);
+                return Eigen::Vector3d(v[0].get<double>(),v[1].get<double>(),v[2].get<double>());
             };
-            const auto& job=result.arcJobs.at(id);
-            if (ds.approvedSide(id) && job.projected) drawSpan(job.curve,true);
-            else for (const auto& span:job.measured) drawSpan(span,false);
+            const auto a=xyz("start_point"),c=xyz("center_point");
+            const Eigen::Vector3d axis=(xyz("middle_point")-a).cross(xyz("end_point")-a).normalized();
+            const double sweep=step.at("sweep_rad");
+            const bool projected=step.at("projection_confirmed");
+            const int steps=std::max(2,int(std::ceil((a-c).norm()*sweep/5.)));
+            auto sample=[&](int j) {
+                const Eigen::Vector3d p=c+Eigen::AngleAxisd(sweep*j/steps,axis)*(a-c);
+                return pcl::PointXYZ(float(p.x()),float(p.y()),float(p.z()));
+            };
+            auto last=sample(0);
+            for (int j=1;j<=steps;++j) {
+                auto next=sample(j);
+                const auto shapeId="arc_"+std::to_string(shape++);
+                viewer->addLine(last,next,projected?1.:0.,projected?0.55:0.85,0.,shapeId);
+                viewer->setShapeRenderingProperties(pcl::visualization::PCL_VISUALIZER_LINE_WIDTH,3,shapeId);
+                last=next;
+            }
         }
         ui->widget->renderWindow()->Render();
 

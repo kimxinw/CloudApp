@@ -1,5 +1,6 @@
 #pragma once
 #include "weld_search.h"
+#include <memory>
 
 // 统一采用底板对齐后的相机坐标，尺寸为 mm。高度 h = z0 - z。
 namespace rib {
@@ -7,6 +8,14 @@ using Cloud = pcl::PointCloud<pcl::PointXYZ>;
 
 struct Policy {
     double planeTolerance = 2.0;
+    // 在对齐坐标系中拟合局部底板，以下长度均为 mm。无二维支撑时使用全局平面。
+    double baseBand = 8;          // 仅使用全局底板附近的薄层
+    double baseCell = 12;         // 网格采样间距，防止密集扫描线主导拟合
+    double baseRadius = 100;      // 端点周围的搜索半径
+    double baseNearest = 45;      // 最近有效网格距离上限
+    double baseResidual = 1.0;    // 拟合内点残差和格内高度离散上限
+    double baseSlope = 0.06;      // 局部平面相对全局底板的最大坡度
+    int baseMinCells = 10;        // 局部平面至少需要的独立网格数
     double projectionClearance = 10.0; // 参与投影的最低离板高度
     int meanK = 50;
     double sigma = 1.0;
@@ -80,7 +89,9 @@ struct ArcJob {
     bool projected=false;
     bool available() const { return projected || !measured.empty(); }
 };
+struct BaseSurface;
 struct Result {
+    std::shared_ptr<const BaseSurface> baseSurface;
     std::vector<WeldSeam2D> seams;
     std::vector<WeldLSeam3D> verticals; // 仅含位置和高度均有依据的立焊侧
     std::vector<WeldArc2D> arcs;   // 投影边界拟合的结构圆弧
@@ -113,6 +124,10 @@ void refineStraightPaths(const Scene& scene,Result& result,const Policy& policy)
 // 在单面选侧后统一分段编号、对齐自由端，并为缺测侧构造待确认的候选。
 void prepareStraightJobs(const Scene& scene,Result& result,const Policy& policy);
 void prepareArcJobs(Result& result,const Policy& policy,int& serial);
+// 在所有交点和偏置确定后统一计算底板高度，原始观测与实际施焊高度分开存储。
+void fitBaseSurface(const Scene& scene,Result& result,const Policy& policy);
+void correctArcHeight(const Result& result,const Arc2D& curve,double lo,double hi,
+                      const Eigen::Matrix3d& toCamera,double z0,nlohmann::json& step);
 // 在选择过滤和手眼变换之前，用完整场景判定端点接触。导出时按最终走向交换两端标志。
 void markContacts(const Scene& scene,const Result& result,const Policy& policy,nlohmann::json& plan);
 // 勾选完成后在相机系统一排序，再按相同顺序变换到基坐标系。

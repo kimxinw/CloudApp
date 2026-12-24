@@ -3205,32 +3205,21 @@ WeldSeamExtractor::ExtractionResult3D WeldSeamExtractor::convertAndGroupTo3D(
 
     qDebug() << "5. seams3d 分配完成, size=" << seams3d.size();
 
-    for (size_t i = 0; i < seams.size(); i++) {
-        seams3d[i].start.x = seams[i].start.x;
-        seams3d[i].start.y = seams[i].start.y;
-        seams3d[i].start.z = z0;
-        seams3d[i].end.x = seams[i].end.x;
-        seams3d[i].end.y = seams[i].end.y;
-        seams3d[i].end.z = z0;
-        seams3d[i].length = seams[i].length;
-
-        seams3d[i].original_index = i;
-        seams3d[i].rib = seams[i].rib;
-
-        Eigen::Vector4f start_homo(seams3d[i].start.x, seams3d[i].start.y, seams3d[i].start.z, 1.0f);
-        Eigen::Vector4f end_homo(seams3d[i].end.x, seams3d[i].end.y, seams3d[i].end.z, 1.0f);
-
-        Eigen::Vector4f start_back = transform_back * start_homo;
-        Eigen::Vector4f end_back = transform_back * end_homo;
-
-        seams3d[i].start.x = start_back.x();
-        seams3d[i].start.y = start_back.y();
-        seams3d[i].start.z = start_back.z();
-        seams3d[i].end.x = end_back.x();
-        seams3d[i].end.y = end_back.y();
-        seams3d[i].end.z = end_back.z();
-
-
+    // 先按底板对齐坐标系的高度还原三维点，再逆旋转。与立焊、预览使用相同的双精度计算。
+    Eigen::Matrix3d toCamera=Eigen::Matrix3d::Identity();
+    if (axis.norm()>1e-6) toCamera=Eigen::AngleAxisd(-angle,axis.cast<double>().normalized()).toRotationMatrix();
+    auto atHeight=[&](const Point2D& p,double h) {
+        const Eigen::Vector3d q=toCamera*Eigen::Vector3d(p.x,p.y,z0-h);
+        return pcl::PointXYZ(float(q.x()),float(q.y()),float(q.z()));
+    };
+    for (size_t i=0;i<seams.size();++i) {
+        const auto& line=seams[i];
+        auto& out=seams3d[i];
+        out.start=atHeight(line.start,line.startHeight);
+        out.end=atHeight(line.end,line.endHeight);
+        out.length=std::hypot(line.length,line.endHeight-line.startHeight);
+        out.original_index=int(i);
+        out.rib=line.rib;
     }
 
     qDebug() << "6. 直线转换完成";
