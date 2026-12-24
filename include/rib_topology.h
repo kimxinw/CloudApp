@@ -110,6 +110,11 @@ void refineStraightPaths(const Scene& scene,Result& result,const Policy& policy)
 // 在单面选侧后统一分段编号、对齐自由端，并为缺测侧构造待确认的候选。
 void prepareStraightJobs(const Scene& scene,Result& result,const Policy& policy);
 void prepareArcJobs(Result& result,const Policy& policy,int& serial);
+// 在选择过滤和手眼变换之前，用完整场景判定端点接触。导出时按最终走向交换两端标志。
+void markContacts(const Scene& scene,const Result& result,const Policy& policy,nlohmann::json& plan);
+bool buildWeldingPath(const nlohmann::json& selected,nlohmann::json& output,
+                      const nlohmann::json* linearPlan=nullptr);
+bool legacyExecutable(const nlohmann::json& execution);
 // 仅接受本次勾选的数字编号，允许不连续和规划器重排。
 bool formatRobotPath(nlohmann::json& execution,nlohmann::json& selection,
                      const std::vector<int>& seamIds);

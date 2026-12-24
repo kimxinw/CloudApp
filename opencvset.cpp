@@ -2761,10 +2761,11 @@ void OpenCVSet::on_pushButton_26_clicked()
         if (int side=ds.approvedSide(id)) approvals.push_back({id,side,true,true});
     }
     const bool hasScene=!scene.aligned.empty();
-    const auto fullPlan=hasScene?rib::allPaths(scene,result,policy,approvals):
+    auto fullPlan=hasScene?rib::allPaths(scene,result,policy,approvals):
         nlohmann::json{{"frame","aligned_xy"},{"unit","mm"},{"offline_only",true}};
+    if (hasScene) rib::markContacts(scene,result,policy,fullPlan);
     auto report=fullPlan;
-    if (hasScene) transformPlanToBase(calibrator,report);
+    const bool calibrated=hasScene && transformPlanToBase(calibrator,report);
     auto selected=ds.selectedPlan(report);
     const auto selectionId=QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
     selected["selection_id"]=selectionId;
@@ -2775,6 +2776,15 @@ void OpenCVSet::on_pushButton_26_clicked()
     }
     addlog(QString("已选 %1 条，离线规划 %2 段，保存至 weldseam/selected_path.json")
            .arg(selected.at("selected_ids").size()).arg(selected.at("path").size()));
+    // 无标定时也能核对八字段文件。相机坐标绝不放到机器人读取的目录。
+    nlohmann::json preview;
+    if (!rib::buildWeldingPath(ds.selectedPlan(fullPlan),preview) ||
+        !QDir().mkpath("weldseam/preview") ||
+        !rib::savePlan("weldseam/preview/welding_path.json",preview)) {
+        addlog("无法生成相机坐标系焊缝预览文件");
+        return;
+    }
+    addlog("已保存相机系预览 weldseam/preview/welding_path.json，仅供离线核对");
     if (!hasScene) {
         addlog("仅有二维边界，已记录选择，请重新过滤后生成路径");
         return;
@@ -2787,7 +2797,7 @@ void OpenCVSet::on_pushButton_26_clicked()
         addlog("全量或圆弧离线规划保存失败");
         return;
     }
-    if (!arcIds.isEmpty()) addlog("圆弧已保存至 arc_path.json，仅供离线复核");
+    if (!arcIds.isEmpty()) addlog("圆弧三点及圆心已保存至 arc_path.json，旧执行器不支持圆弧");
     if (selected.at("path").empty()) {
         addlog("本次仅记录待补测候选，未生成运动");
         return;
@@ -2803,49 +2813,69 @@ void OpenCVSet::on_pushButton_26_clicked()
     // 三类已选路径共用相机系预览，手眼标定缺失时仍可离线查看。
     rib::Cloud::Ptr display(new rib::Cloud);
     if (pcl::io::loadPCDFile("cloud_platform.pcd",*display)<0 || display->empty()) {
-        addlog("平台点云加载失败，无法显示已选路径");
+        addlog("平台点云加载失败，跳过三维显示");
+    } else {
+        viewer->removeAllShapes();
+        if (viewer->contains("cloud_display")) viewer->removePointCloud("cloud_display");
+        viewer->addPointCloud(display,"cloud_display");
+        viewer->resetCamera();
+        int lineId=0;
+        auto drawLine=[&](const auto& seam) {
+            const auto id="line_id_"+std::to_string(lineId++);
+            viewer->addLine(seam.start,seam.end,1.,0.,0.,id);
+            viewer->setShapeRenderingProperties(pcl::visualization::PCL_VISUALIZER_LINE_WIDTH,5,id);
+        };
+        for (const auto& group:result3d.grouped_seams)
+            for (const auto& seam:group) drawLine(seam);
+        for (const auto& seam:result3d.vertical_seams) drawLine(seam);
+        const auto rotation=Eigen::AngleAxisf(-scene.angle,scene.axis.normalized()).toRotationMatrix();
+        int shape=0;
+        for (int id:arcIds) {
+            auto drawSpan=[&](const Arc2D& span,bool projected) {
+                auto sample=[&](double t) {
+                    Point2D p=span.getPointAtAngle(t);
+                    Eigen::Vector3f q=rotation*Eigen::Vector3f(float(p.x),float(p.y),scene.z0);
+                    return pcl::PointXYZ(q.x(),q.y(),q.z());
+                };
+                auto last=sample(span.start_angle);
+                int steps=std::max(2,int(std::ceil(span.getArcLength()/5.)));
+                for (int j=1;j<=steps;++j) {
+                    auto next=sample(span.start_angle+(span.end_angle-span.start_angle)*j/steps);
+                    const auto shapeId="arc_"+std::to_string(shape++);
+                    viewer->addLine(last,next,projected?1.:0.,projected?0.55:0.85,0.,shapeId);
+                    viewer->setShapeRenderingProperties(pcl::visualization::PCL_VISUALIZER_LINE_WIDTH,3,shapeId);
+                    last=next;
+                }
+            };
+            const auto& job=result.arcJobs.at(id);
+            if (ds.approvedSide(id) && job.projected) drawSpan(job.curve,true);
+            else for (const auto& span:job.measured) drawSpan(span,false);
+        }
+        ui->widget->renderWindow()->Render();
+
+    }
+    if (!calibrated) {
+        addlog("缺少有效手眼标定，仅保存离线预览，未更新机器人基坐标文件");
         return;
     }
-    viewer->removeAllShapes();
-    if (viewer->contains("cloud_display")) viewer->removePointCloud("cloud_display");
-    viewer->addPointCloud(display,"cloud_display");
-    viewer->resetCamera();
-    int lineId=0;
-    auto drawLine=[&](const auto& seam) {
-        const auto id="line_id_"+std::to_string(lineId++);
-        viewer->addLine(seam.start,seam.end,1.,0.,0.,id);
-        viewer->setShapeRenderingProperties(pcl::visualization::PCL_VISUALIZER_LINE_WIDTH,5,id);
+    auto publish=[&](const nlohmann::json& linear,const nlohmann::json& groups,std::vector<int> ids) {
+        nlohmann::json output;
+        for (int index:arcIds) ids.push_back(result.arcJobs.at(index).seamId);
+        if (!rib::buildWeldingPath(selected,output,&linear) || !rib::formatRobotPath(output,selected,ids)) {
+            addlog("任务编号或几何与本轮选择不符，未更新输出文件");
+            return;
+        }
+        if (!rib::savePlan("weldseam/grouped_seams.json",groups) ||
+            !rib::savePlan("weldseam/welding_path.json",output) ||
+            !rib::savePlan("weldseam/selected_path.json",selected)) {
+            addlog("机器人路径保存失败");
+            return;
+        }
+        addlog(QString("已生成 weldseam/welding_path.json，直线平焊 %1、立焊 %2、圆弧焊 %3")
+               .arg(selected_indices.size()).arg(verticalIds.size()).arg(arcIds.size()));
     };
-    for (const auto& group:result3d.grouped_seams)
-        for (const auto& seam:group) drawLine(seam);
-    for (const auto& seam:result3d.vertical_seams) drawLine(seam);
-    const auto rotation=Eigen::AngleAxisf(-scene.angle,scene.axis.normalized()).toRotationMatrix();
-    int shape=0;
-    for (int id:arcIds) {
-        auto drawSpan=[&](const Arc2D& span,bool projected) {
-            auto sample=[&](double t) {
-                Point2D p=span.getPointAtAngle(t);
-                Eigen::Vector3f q=rotation*Eigen::Vector3f(float(p.x),float(p.y),scene.z0);
-                return pcl::PointXYZ(q.x(),q.y(),q.z());
-            };
-            auto last=sample(span.start_angle);
-            int steps=std::max(2,int(std::ceil(span.getArcLength()/5.)));
-            for (int j=1;j<=steps;++j) {
-                auto next=sample(span.start_angle+(span.end_angle-span.start_angle)*j/steps);
-                const auto shapeId="arc_"+std::to_string(shape++);
-                viewer->addLine(last,next,projected?1.:0.,projected?0.55:0.85,0.,shapeId);
-                viewer->setShapeRenderingProperties(pcl::visualization::PCL_VISUALIZER_LINE_WIDTH,3,shapeId);
-                last=next;
-            }
-        };
-        const auto& job=result.arcJobs.at(id);
-        if (ds.approvedSide(id) && job.projected) drawSpan(job.curve,true);
-        else for (const auto& span:job.measured) drawSpan(span,false);
-    }
-    ui->widget->renderWindow()->Render();
-
     if (seams.empty() && result3d.vertical_seams.empty()) {
-        addlog("本次没有可导出的直线或立焊任务");
+        publish({{"path",nlohmann::json::array()}},nlohmann::json::array(),{});
         return;
     }
     // 统一变换已选任务和侧向参考点。标定缺失时只保留相机系离线报告。
@@ -2940,17 +2970,7 @@ void OpenCVSet::on_pushButton_26_clicked()
         addlog("分组文件的焊缝编号与选择不符，未更新执行文件");
         return;
     }
-    if (!rib::formatRobotPath(execution,selected,seamIds)) {
-        addlog("机器人任务字段或编号不完整，未更新执行文件");
-        return;
-    }
-    if (!rib::savePlan("weldseam/grouped_seams.json",groups) ||
-        !rib::savePlan("weldseam/welding_path.json",execution) ||
-        !rib::savePlan("weldseam/selected_path.json",selected)) {
-        addlog("机器人路径保存失败");
-        return;
-    }
-    addlog(QString("已生成 %1 条直线平焊、%2 条立焊任务").arg(selected_indices.size()).arg(verticalIds.size()));
+    publish(execution,groups,seamIds);
 
 }
 
@@ -3740,6 +3760,10 @@ void OpenCVSet::on_pushButton_40_clicked()
             addlog("本次勾选未生成匹配的直线或立焊执行路径，已阻止使用旧文件");
             return;
         }
+    }
+    if (!rib::legacyExecutable(data2)) {
+        addlog("当前路径含圆弧焊或未知类型，旧执行器仅支持平焊和立焊，整批未发送");
+        return;
     }
     PathData data = data2.get<PathData>();
     qDebug()<<"读取出焊缝"<<data.path.size();

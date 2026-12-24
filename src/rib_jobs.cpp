@@ -529,5 +529,136 @@ Json allPaths(const Scene& scene,const Result& result,const Policy& cfg,
     }
     return out;
 }
+namespace {
+Eigen::Vector3d xyz(const Json& a)
+{
+    if (!a.is_array() || a.size()!=3) throw std::invalid_argument("坐标必须为三维");
+    Eigen::Vector3d v(a[0].get<double>(),a[1].get<double>(),a[2].get<double>());
+    if (!v.allFinite()) throw std::invalid_argument("坐标无效");
+    return v;
+}
+}
+
+// 接触是工件的属性。即使只选一条，仍参考另一块筋板的有限板面，排除平行对侧、
+// 已归并碎段和光滑相切的延续。立焊的高度截断点不自动视为与底板接触。
+void markContacts(const Scene& scene,const Result& result,const Policy& cfg,Json& plan)
+{
+    const auto rotate=Eigen::AngleAxisd(scene.angle,scene.axis.cast<double>().normalized()).toRotationMatrix();
+    for (auto& step:plan.at("path")) {
+        const bool vertical=step.at("type")=="vertical",arc=step.at("type")=="arc";
+        const Eigen::Vector3d a=rotate*xyz(step.at("start_point")),b=rotate*xyz(step.at("end_point"));
+        auto contact=[&](const Eigen::Vector3d& q) {
+            if (vertical) return std::abs(scene.z0-q.z())<=cfg.planeTolerance;
+            const V p=q.head<2>();
+            V d=(b-a).head<2>();
+            if (arc) d=normal(p-(rotate*xyz(step.at("center_point"))).head<2>());
+            d.normalize();
+            for (int i=0;i<int(result.seams.size());++i) {
+                const auto& line=result.seams[i];
+                const auto& row=result.graph.at("seams").at(i);
+                if (row.contains("merged_into") || (!arc && line.rib.id==step.at("rib_id"))) continue;
+                const V start=point(line.start),v=point(line.end)-start;
+                if (v.squaredNorm()<1e-12 || std::abs(d.dot(v.normalized()))>
+                    std::cos(cfg.minBranchDegrees*M_PI/180)) continue;
+                const double t=std::clamp((p-start).dot(v)/v.squaredNorm(),0.,1.);
+                if ((p-start-t*v).norm()<=cfg.junctionTolerance) return true;
+            }
+            return false;
+        };
+        step["start_contact"]=contact(a);
+        step["end_contact"]=contact(b);
+    }
+}
+
+// 一个列表编号只占一行。跨半圆插补时保留第一段的起始切向和最后一段的终点。
+// 直线规划器可以重排或反向，按编号匹配实际端点，拒绝使用另一轮规划的几何。
+bool buildWeldingPath(const Json& selected,Json& output,const Json* linearPlan)
+try {
+    using P=Eigen::Vector3d;
+    const auto& steps=selected.at("path");
+    if (!steps.is_array()) return false;
+    Json path=Json::array();
+    std::map<int,const Json*> linear;
+    std::set<int> seen;
+    auto append=[&](const Json& s,const Json& last,const Json* planned) {
+        const int id=s.at("seam_id");
+        const auto type=s.at("type").get<std::string>();
+        const int code=type=="flat"?0:type=="vertical"?1:type=="arc"?2:-1;
+        if (id<1 || code<0 || !seen.insert(id).second) return false;
+        const P original=xyz(s.at("start_point")),finish=xyz(last.at("end_point"));
+        P a=original,b=finish;
+        int head=s.at("start_contact").get<bool>(),tail=last.at("end_contact").get<bool>();
+        if (planned) {
+            if (planned->at("weld_position")!=Json::array({code})) return false;
+            a=xyz(planned->at("start_point")); b=xyz(planned->at("end_point"));
+            const double same=std::max((a-original).norm(),(b-finish).norm());
+            const double reversed=std::max((a-finish).norm(),(b-original).norm());
+            if (std::min(same,reversed)>.01) return false;
+            if (reversed<same) std::swap(head,tail);
+        }
+        P direction=b-a;
+        if (code==2) {
+            const P r=a-xyz(s.at("center_point"));
+            const P plane=(xyz(s.at("middle_point"))-a).cross(xyz(s.at("end_point"))-a);
+            direction=plane.cross(r);
+        }
+        if (direction.norm()<1e-8 || !direction.allFinite()) return false;
+        direction.normalize();
+        double angle=std::atan2(direction.y(),direction.x())*180/M_PI-180.;
+        if (code==1) {
+            // 与 OpenCVSet 的进枪侧和 weld_search 的 azimuth - 180 采用同一约定。
+            const P flank=xyz(s.at("lead_in_point"))-original;
+            if (std::hypot(flank.x(),flank.y())<1e-5) return false;
+            angle=std::fmod(std::atan2(flank.y(),flank.x())*180/M_PI+450.,360.)-180.;
+            if (planned) angle=planned->at("angle_deg").at(0).get<double>();
+        }
+        if (!std::isfinite(angle)) return false;
+        path.push_back({{"seam_id",id},{"start_point",{a.x(),a.y(),a.z()}},{"end_point",{b.x(),b.y(),b.z()}},
+            {"direction",{direction.x(),direction.y(),direction.z()}},{"weld_position",{code}},
+            {"angle_deg",{angle}},{"start_angle",{head}},{"end_angle",{tail}}});
+        return true;
+    };
+    for (const auto& s:steps) if (s.at("type")!="arc") {
+        if (linearPlan) {
+            if (!linear.emplace(s.at("seam_id").get<int>(),&s).second) return false;
+        } else if (!append(s,s,nullptr)) return false;
+    }
+    if (linearPlan) {
+        if (!linearPlan->at("path").is_array()) return false;
+        for (const auto& row:linearPlan->at("path")) {
+            auto it=linear.find(row.at("seam_id").get<int>());
+            if (it==linear.end() || !append(*it->second,*it->second,&row)) return false;
+            linear.erase(it);
+        }
+        if (!linear.empty()) return false;
+    }
+    for (size_t i=0;i<steps.size();++i) if (steps[i].at("type")=="arc") {
+        const auto& first=steps[i];
+        if (!first.at("new_interval").get<bool>()) return false;
+        while (i+1<steps.size() && steps[i+1].at("seam_id")==first.at("seam_id")) {
+            const auto& next=steps[i+1];
+            if (next.at("type")!="arc" || next.at("new_interval").get<bool>() ||
+                next.at("interval_id")!=first.at("interval_id") ||
+                (xyz(steps[i].at("end_point"))-xyz(next.at("start_point"))).norm()>.01) return false;
+            ++i;
+        }
+        if (!append(first,steps[i],nullptr)) return false;
+    }
+    output={{"path",std::move(path)}};
+    return true;
+} catch (const std::exception&) {return false;}
+
+// 旧执行器只有直线与立焊两种运动。必须在发出任何一条运动前检查完整文件。
+bool legacyExecutable(const Json& execution)
+{
+    if (!execution.contains("path") || !execution.at("path").is_array() || execution.at("path").empty()) return false;
+    for (const auto& row:execution.at("path")) {
+        if (!row.contains("weld_position")) return false;
+        const auto& pos=row.at("weld_position");
+        if (pos!=Json::array({0}) && pos!=Json::array({1})) return false;
+    }
+    return true;
+}
+
 }
 

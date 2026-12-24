@@ -1,5 +1,7 @@
 #include "rib_topology.h"
 #include <QCryptographicHash>
+#include <algorithm>
+#include <array>
 #include <set>
 #include <QDir>
 #include <QFile>
@@ -23,10 +25,57 @@ std::string digest(const QString& path)
     return hash.result().toHex().toStdString();
 }
 
-bool saveJson(const QString& path, const Json& value)
+// 路径文件保留分层缩进，坐标、方向和单值标记各占一行。
+// 只调整排版，字符串转义和数字精度仍由 JSON 库处理。
+void appendPlan(std::string& out,const Json& value,int indent)
+{
+    if (value.is_primitive() || value.empty()) {
+        out+=value.dump();
+        return;
+    }
+    if (value.is_array() && value.size()<=3 &&
+        std::all_of(value.begin(),value.end(),[](const Json& v){return v.is_number();})) {
+        out+='[';
+        for (size_t i=0;i<value.size();++i) {
+            if (i) out+=", ";
+            out+=value[i].dump();
+        }
+        out+=']';
+        return;
+    }
+
+    const bool object=value.is_object();
+    out+=object?'{':'[';
+    bool first=true;
+    auto item=[&](const std::string& key,const Json& child) {
+        out+=first?"\n":",\n";
+        first=false;
+        out.append(indent+2,' ');
+        if (object) out+=Json(key).dump()+": ";
+        appendPlan(out,child,indent+2);
+    };
+    static constexpr std::array<const char*,8> fields={
+        "seam_id","start_point","end_point","direction","weld_position","angle_deg","start_angle","end_angle"};
+    if (object && value.size()==fields.size() &&
+        std::all_of(fields.begin(),fields.end(),[&](const char* key){return value.contains(key);})) {
+        for (const char* key:fields) item(key,value.at(key));
+    } else if (object) {
+        for (auto it=value.begin();it!=value.end();++it) item(it.key(),*it);
+    } else {
+        for (const auto& child:value) item({},child);
+    }
+    out+='\n';
+    out.append(indent,' ');
+    out+=object?'}':']';
+}
+
+bool saveJson(const QString& path, const Json& value, bool plan=false)
 {
     QSaveFile file(path);
-    auto content = QByteArray::fromStdString(value.dump(2));
+    std::string data;
+    if (plan) appendPlan(data,value,0);
+    else data=value.dump(2);
+    const auto content=QByteArray::fromStdString(data);
     return file.open(QIODevice::WriteOnly) && file.write(content) == content.size() && file.commit();
 }
 
@@ -111,7 +160,8 @@ bool formatRobotPath(Json& execution,Json& selection,const std::vector<int>& sea
             for (const auto& v:values) if (!v.is_number() || !std::isfinite(v.get<double>())) return false;
             data[key]=values;
         }
-        for (const char* key:{"weld_position","start_angle","end_angle"})
+        if (data["weld_position"][0]!=0 && data["weld_position"][0]!=1 && data["weld_position"][0]!=2) return false;
+        for (const char* key:{"start_angle","end_angle"})
             if (data[key][0]!=0 && data[key][0]!=1) return false;
         path.push_back(std::move(data));
         mapping.push_back({{"seam_id",id},{"display_id",id}});
@@ -124,7 +174,7 @@ bool formatRobotPath(Json& execution,Json& selection,const std::vector<int>& sea
 
 bool savePlan(const QString& path,const Json& plan)
 {
-    return saveJson(path,plan);
+    return saveJson(path,plan,true);
 }
 
 bool saveGraph(const QString& path, const Result& result)
