@@ -1,4 +1,6 @@
 #include "rib_topology.h"
+#include <array>
+#include <map>
 
 namespace rib {
 namespace {
@@ -119,6 +121,189 @@ void pairTracks(std::vector<Track>& tracks, Json& graph, const Policy& cfg)
         b.edge.rib.side = -a.edge.rib.side;
         graph["pairs"].push_back({{"edges", {m.i,m.j}}, {"width_mm",m.width}});
     }
+}
+
+// 以已配对支板的端部为原点，向外为 x，横向为 y。平行扫描时短横板
+// 单侧点数不足以独立 RANSAC，按截面等权估计两条边，避免密集端盖主导方向。
+bool fitSparseCrossbar(const Scene& scene,const std::vector<bool>& used,
+                       Point2D origin,Point2D out,double halfWidth,
+                       const Policy& cfg,std::array<Edge,2>& sides)
+{
+    const double pitch=cfg.gap, tol=cfg.lineTolerance;
+    auto local=[&](Point2D p) {
+        const auto d=diff(p,origin);
+        return Point2D(dot(d,out),cross(out,d));
+    };
+    const int skip=int(std::ceil((halfWidth+2*tol)/pitch));
+    std::map<int,std::vector<double>> bins;
+    std::vector<int> ids;
+    for (int i=0;i<int(scene.boundary.size());++i) {
+        if (used[i]) continue;
+        const auto& p=scene.boundary[i];
+        const auto q=local({p.x,p.y});
+        if (q.x < -cfg.maxWidth || q.x>2*cfg.maxWidth || std::abs(q.y)>cfg.jointSearch) continue;
+        ids.push_back(i);
+        bins[int(std::floor(q.y/pitch))].push_back(q.x);
+    }
+    struct Slice { double y; std::array<double,2> x; };
+    std::vector<Slice> rows;
+    for (int sign:{-1,1}) {
+        int count=0,miss=0;
+        for (int k=skip;k*pitch<cfg.jointSearch;++k) {
+            auto it=bins.find(sign>0?k:-k-1);
+            if (it==bins.end() || it->second.size()<2) {
+                if (++miss>1) break;
+                continue;
+            }
+            miss=0;
+            auto& v=it->second;
+            std::sort(v.begin(),v.end());
+            // 每端去掉少量极值；只有两个点的截面保留两个实测值。
+            size_t trim=size_t(0.15*v.size());
+            rows.push_back({sign*(k+0.5)*pitch,{v[trim],v[v.size()-1-trim]}});
+            ++count;
+        }
+        if (count<4 || count*pitch<cfg.junctionGuard) return false;
+    }
+    auto median=[](std::vector<double> v) {
+        std::sort(v.begin(),v.end());
+        return (v[(v.size()-1)/2]+v[v.size()/2])*0.5;
+    };
+    std::vector<double> slopes[2];
+    for (const auto& a:rows) for (const auto& b:rows) {
+        if (a.y>=0 || b.y<=0) continue;
+        for (int s:{0,1}) slopes[s].push_back((b.x[s]-a.x[s])/(b.y-a.y));
+    }
+    const double m0=median(slopes[0]),m1=median(slopes[1]),m=(m0+m1)*0.5;
+    const double scale=std::hypot(1.,m);
+    if (std::abs(std::atan(m0)-std::atan(m1))>cfg.parallelDegrees*M_PI/180 ||
+        1/scale<std::sin(cfg.minBranchDegrees*M_PI/180)) return false;
+    double offset[2];
+    for (int s:{0,1}) {
+        std::vector<double> intercepts;
+        for (const auto& r:rows) intercepts.push_back(r.x[s]-m*r.y);
+        offset[s]=median(intercepts);
+        for (int sign:{-1,1}) {
+            int total=0,hits=0;
+            for (const auto& r:rows) if (sign*r.y>0) {
+                ++total;
+                if (std::abs(r.x[s]-m*r.y-offset[s])<=tol*scale+std::abs(m)*pitch/2) ++hits;
+            }
+            if (hits<cfg.minOverlap*total) return false;
+        }
+    }
+    const double width=(offset[1]-offset[0])/scale;
+    if (width<cfg.minWidth || width>cfg.maxWidth || std::abs(offset[0])>2*cfg.junctionTolerance)
+        return false;
+
+    // 端点取自真实轮廓投影。两条边都必须在交点两翼有支撑，不能由一侧偏置生成。
+    double lo=0,hi=0;
+    for (const auto& r:rows) { lo=std::min(lo,r.y-pitch/2); hi=std::max(hi,r.y+pitch/2); }
+    // 搜索窗口截断的长边不能把窗口边缘当成工件端点。
+    if (std::max(-lo,hi)>=cfg.jointSearch) return false;
+    for (int s:{0,1}) {
+        auto& e=sides[s];
+        double start=0,end=0;
+        for (int id:ids) {
+            const auto& p=scene.boundary[id];
+            auto q=local({p.x,p.y});
+            const double x=q.x-m*q.y;
+            if (q.y<lo || q.y>hi || std::abs(x-offset[s])>tol*scale ||
+                std::abs(x-offset[s])>=std::abs(x-offset[1-s])) continue;
+            const double y=q.y+m*(x-offset[s])/(scale*scale);
+            start=std::min(start,y);
+            end=std::max(end,y);
+            e.inlier_indices.push_back(id);
+        }
+        if (start>lo+2*pitch || end<hi-2*pitch || e.inlier_indices.size()<rows.size()) return false;
+        auto at=[&](double y) {
+            const double x=offset[s]+m*y;
+            return Point2D(origin.x+x*out.x-y*out.y,origin.y+x*out.y+y*out.x);
+        };
+        e.start=at(start); e.end=at(end);
+        e.length=e.start.distance(e.end);
+        auto d=e.direction();
+        e.line=Line2D(d.y,-d.x,d.x*e.start.y-d.y*e.start.x);
+        e.angle=e.line.angle*180/M_PI;
+        e.rib.review=true;
+        // 回查未投影点云。每个完整的双格区间都要有离板三维点，
+        // 尤其是背面跨接触区的位置，防止把两段独立轮廓拼成通板。
+        std::map<int,int> support;
+        bool acrossCenter=false;
+        for (const auto& p:scene.aligned) {
+            if (!p.getVector3fMap().allFinite() || scene.z0-p.z<cfg.projectionClearance) continue;
+            auto q=local({p.x,p.y});
+            if (q.y<start || q.y>end || std::abs(q.x-m*q.y-offset[s])>tol*scale) continue;
+            ++support[int(std::floor(q.y/(2*pitch)))];
+            if (std::abs(q.y)<=halfWidth) acrossCenter=true;
+        }
+        if (s==1 && !acrossCenter) return false;
+        for (int k=int(std::ceil(start/(2*pitch)));k<int(std::floor(end/(2*pitch)));++k)
+            if (support[k]==0) return false;
+    }
+    return true;
+}
+
+Json recoverSparseCrossbars(const Scene& scene,std::vector<Edge>& lines,
+                             const std::vector<WeldArc2D>& arcs,const Policy& cfg)
+{
+    Json evidence=Json::array();
+    if (lines.size()<2 || scene.aligned.empty() || !(cfg.gap>0 && cfg.jointSearch>0)) return evidence;
+    std::vector<bool> used(scene.boundary.size());
+    auto mark=[&](const auto& e){ for (int id:e.inlier_indices) used.at(id)=true; };
+    std::vector<Track> tracks;
+    for (const auto& e:lines) { mark(e); tracks.emplace_back(e); }
+    for (const auto& arc:arcs) mark(arc);
+    Json pairs;
+    pairTracks(tracks,pairs,cfg);
+    for (int i=0;i<int(tracks.size());++i) {
+        const auto& a=tracks[i];
+        if (a.mate<=i) continue;
+        const auto& b=tracks[a.mate];
+        for (int sign:{-1,1}) {
+            const Point2D out(sign*a.dir.x,sign*a.dir.y);
+            const bool aEnd=sign>0,bEnd=dot(out,b.dir)>0;
+            auto& p=aEnd?lines[i].end:lines[i].start;
+            auto& q=bEnd?lines[a.mate].end:lines[a.mate].start;
+            if (std::abs(dot(diff(p,q),out))>cfg.maxWidth) continue;
+            Point2D origin((p.x+q.x)/2,(p.y+q.y)/2);
+            bool occupied=false;
+            for (const auto& e:lines) {
+                const Point2D d((e.end.x-e.start.x)/e.length,(e.end.y-e.start.y)/e.length);
+                const auto delta=diff(origin,e.start);
+                if (std::abs(cross(out,d))>=std::sin(cfg.minBranchDegrees*M_PI/180) &&
+                    std::abs(cross(d,delta))<=2*cfg.maxWidth &&
+                    dot(d,delta)>=-cfg.junctionGuard && dot(d,delta)<=e.length+cfg.junctionGuard) {
+                    occupied=true;
+                    break;
+                }
+            }
+            if (occupied) continue;
+            std::array<Edge,2> sides;
+            if (!fitSparseCrossbar(scene,used,origin,out,std::abs(cross(out,diff(p,q)))/2,cfg,sides)) continue;
+            const Track front(sides[0]);
+            auto intersect=[&](const Track& t) {
+                return t.at(cross(diff(front.edge.start,t.edge.start),front.dir)/cross(t.dir,front.dir));
+            };
+            const auto u=intersect(a),v=intersect(b);
+            auto valid=[&](Point2D tip,Point2D hit) {
+                const double t=front.along(hit);
+                return tip.distance(hit)<=2*cfg.junctionTolerance && t>=cfg.junctionGuard &&
+                       t<=front.edge.length-cfg.junctionGuard;
+            };
+            if (!valid(p,u) || !valid(q,v)) continue;
+            evidence.push_back({{"observed_tips",{xy(p),xy(q)}},{"contact",{xy(u),xy(v)}},
+                {"boundary_counts",{sides[0].inlier_indices.size(),sides[1].inlier_indices.size()}},
+                {"width_mm",std::abs(front.offset(sides[1].center()))},{"requires_review",true}});
+            p=u; q=v;
+            for (int j:{i,a.mate}) {
+                lines[j].length=lines[j].start.distance(lines[j].end);
+                lines[j].rib.review=true;
+            }
+            for (auto& e:sides) { mark(e); lines.push_back(std::move(e)); }
+        }
+    }
+    return evidence;
 }
 
 // 三维板面仅用于确定结构和交接关系，不按高度分层切断已拟合的边界。
@@ -606,7 +791,10 @@ Result extract(const Scene& scene, const Policy& cfg)
     auto lines = fitter.extractLineCandidates(points);
     // 拟合圆弧时仍使用全部边界，直线模型仅用作相切约束，不提前扣除点。
     auto arcs = fitArcs(scene,lines,cfg);
+    Json recovered;
+    if (cfg.doubleSide) recovered=recoverSparseCrossbars(scene,lines,arcs,cfg);
     auto result = build(scene,std::move(lines),cfg);
+    if (!recovered.empty()) result.graph["sparse_crossbars"]=std::move(recovered);
     result.arcs = std::move(arcs);
     profileArcs(scene,result,cfg);
     return result;

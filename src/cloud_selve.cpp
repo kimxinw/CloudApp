@@ -806,19 +806,35 @@ cv::Point3f getBoardCenterFromPose(const cv::Mat& img,
     return cv::Point3f(center_cam.at<double>(0), center_cam.at<double>(1), center_cam.at<double>(2));
 }
 
-// 激光平面标定辅助函数
+// 激光平面标定辅助函数：用同一姿态的无激光图做背景差，只保留激光点亮起的像素。
+// 新标定图中棋盘格白格本身较亮，若只按 laser 图阈值取重心，白格会混入激光中心。
 std::vector<cv::Point2f> extractLaserCenterline(const cv::Mat& img_laser,
+                                                const cv::Mat& img_background,
                                                 const std::vector<cv::Point2f>& corners,
                                                 cv::Size board_size,
                                                 int threshold = 30) {
-    cv::Mat gray;
-    if (img_laser.channels() == 3)
-        cv::cvtColor(img_laser, gray, cv::COLOR_BGR2GRAY);
-    else
-        gray = img_laser.clone();
+    auto toGray = [](const cv::Mat& img) {
+        cv::Mat gray;
+        if (img.channels() == 3)
+            cv::cvtColor(img, gray, cv::COLOR_BGR2GRAY);
+        else
+            gray = img.clone();
+        return gray;
+    };
+    const cv::Mat gray_laser = toGray(img_laser);
+    const cv::Mat gray_background = toGray(img_background);
+    if (gray_laser.size() != gray_background.size()) {
+        qDebug() << "错误: 有激光图与无激光图分辨率不一致";
+        return {};
+    }
 
-    cv::Mat blurred;
-    cv::GaussianBlur(gray, blurred, cv::Size(5, 5), 1.0);
+    cv::Mat blurred_laser, blurred_background;
+    cv::GaussianBlur(gray_laser, blurred_laser, cv::Size(5, 5), 1.0);
+    cv::GaussianBlur(gray_background, blurred_background, cv::Size(5, 5), 1.0);
+
+    // 8 位饱和减法：仅保留有激光时变亮的像素，负差全部置零。
+    cv::Mat diff;
+    cv::subtract(blurred_laser, blurred_background, diff);
 
     std::vector<cv::Point2f> center_points;
 
@@ -826,18 +842,18 @@ std::vector<cv::Point2f> extractLaserCenterline(const cv::Mat& img_laser,
     cv::Rect roi = getBoardROI(corners, board_size);
 
     // 保存ROI可视化
-    cv::Mat roi_debug = gray.clone();
+    cv::Mat roi_debug = gray_laser.clone();
     cv::rectangle(roi_debug, roi, cv::Scalar(255, 255, 255), 2);
     cv::imwrite("./debug_roi.png", roi_debug);
     qDebug() << "已保存ROI可视化 debug_roi.png";
 
-    // 动态阈值
-    cv::Mat roi_img = blurred(roi);
-    cv::Scalar mean_val = cv::mean(roi_img);
-    int dynamic_threshold = (std::max)(threshold, (int)mean_val[0] + 30);
-    qDebug() << "动态阈值:" << dynamic_threshold << "ROI均值:" << mean_val[0];
+    // 在背景差图上计算动态阈值，避免棋盘格白格参与激光中心计算。
+    cv::Mat roi_diff = diff(roi);
+    cv::Scalar mean_diff = cv::mean(roi_diff);
+    int dynamic_threshold = (std::max)(threshold, (int)mean_diff[0] + 20);
+    qDebug() << "背景差动态阈值:" << dynamic_threshold << "ROI平均差值:" << mean_diff[0];
 
-    // 按行扫描（横向激光应该按列，但先确认激光线方向）
+    // 按列扫描，对超过阈值的激光差值像素求加权中心。
     int points_found = 0;
 
     for (int col = roi.x; col < roi.x + roi.width; col++) {
@@ -846,7 +862,7 @@ std::vector<cv::Point2f> extractLaserCenterline(const cv::Mat& img_laser,
         int valid_count = 0;
 
         for (int row = roi.y; row < roi.y + roi.height; row++) {
-            int intensity = blurred.at<uchar>(row, col);
+            int intensity = diff.at<uchar>(row, col);
             if (intensity > dynamic_threshold) {
                 sum_intensity += intensity;
                 sum_y += row * intensity;
@@ -860,8 +876,6 @@ std::vector<cv::Point2f> extractLaserCenterline(const cv::Mat& img_laser,
             points_found++;
         }
     }
-
-
 
     qDebug() << "提取到" << points_found << "个激光点";
     return center_points;
@@ -969,7 +983,7 @@ void Cloud_selve::calibrateCameraFromImages(const QString& imageDir,
     qDebug() << "结果已保存到 camera_calib.yaml";
 }
 
-void Cloud_selve::calibrateLaserPlane(const QString& cameraCalibFile,
+bool Cloud_selve::calibrateLaserPlane(const QString& cameraCalibFile,
                                       const QString& calibImgPose1,
                                       const QString& laserImgPose1,
                                       const QString& calibImgPose2,
@@ -977,13 +991,20 @@ void Cloud_selve::calibrateLaserPlane(const QString& cameraCalibFile,
                                       int board_width,
                                       int board_height,
                                       float square_size_mm,
-                                      QString filename)
+                                      QString filename,
+                                      QString* errorMessage)
 {
+    auto fail = [&](const QString& message) {
+        qDebug() << message;
+        if (errorMessage) *errorMessage = message;
+        return false;
+    };
+
     // 1. 加载相机参数
     cv::FileStorage fs(cameraCalibFile.toStdString(), cv::FileStorage::READ);
     if (!fs.isOpened()) {
-        qDebug()<<"错误: 找不到相机标定文件,请先完成相机标定!";
-        return;
+        return fail(QStringLiteral("找不到相机标定文件 %1，请先完成相机标定，并确认运行目录正确")
+                        .arg(cameraCalibFile));
     }
 
     cv::Mat camera_matrix, dist_coeffs;
@@ -999,8 +1020,7 @@ void Cloud_selve::calibrateLaserPlane(const QString& cameraCalibFile,
 
     if (calib_img_pose1.empty() || laser_img_pose1.empty() ||
         calib_img_pose2.empty() || laser_img_pose2.empty()) {
-        qDebug()<<"错误：标定图片不存在,检查图片是否正确";
-        return;
+        return fail(QStringLiteral("标定图片不存在或无法读取，请检查 nolaser/laser 图像路径"));
     }
 
     // 3. 准备标定板3D点（两个位置都用Z=0）
@@ -1024,8 +1044,7 @@ void Cloud_selve::calibrateLaserPlane(const QString& cameraCalibFile,
                                             cv::CALIB_CB_ADAPTIVE_THRESH + cv::CALIB_CB_NORMALIZE_IMAGE);
 
     if (!found1 || !found2) {
-        qDebug()<<"错误: 无法检测到棋盘格角点";
-        return;
+        return fail(QStringLiteral("无法检测到棋盘格角点，请检查无激光图中的棋盘格是否完整、清晰"));
     }
 
     // 亚像素优化
@@ -1044,13 +1063,14 @@ void Cloud_selve::calibrateLaserPlane(const QString& cameraCalibFile,
     qDebug() << "位置2 tvec Z:" << tvec2.at<double>(2);
     qDebug() << "Z差值:" << (tvec2.at<double>(2) - tvec1.at<double>(2)) << "mm";
 
-    // 5. 提取激光条纹中心线
-    std::vector<cv::Point2f> laser_pts1_2d = extractLaserCenterline(laser_img_pose1, corners1, board_size, 30);
-    std::vector<cv::Point2f> laser_pts2_2d = extractLaserCenterline(laser_img_pose2, corners2, board_size, 30);
+    // 5. 提取激光条纹中心线（用同姿态无激光图做背景差）
+    std::vector<cv::Point2f> laser_pts1_2d =
+        extractLaserCenterline(laser_img_pose1, calib_img_pose1, corners1, board_size, 30);
+    std::vector<cv::Point2f> laser_pts2_2d =
+        extractLaserCenterline(laser_img_pose2, calib_img_pose2, corners2, board_size, 30);
 
     if (laser_pts1_2d.empty() || laser_pts2_2d.empty()) {
-        qDebug()<<"错误: 未提取到激光点，请检查激光是否打开且清晰可见";
-        return;
+        return fail(QStringLiteral("未提取到激光点，请检查激光是否打开、有激光图与无激光图姿态是否一致"));
     }
 
     // 6. 计算激光点在相机坐标系下的3D坐标（使用棋盘格平面方程）
@@ -1108,8 +1128,7 @@ void Cloud_selve::calibrateLaserPlane(const QString& cameraCalibFile,
     }
 
     if (all_points.size() < 10) {
-        qDebug()<<"错误: 3D点数量不足，无法拟合光平面";
-        return;
+        return fail(QStringLiteral("3D 标定点数量不足，无法拟合光平面"));
     }
 
     // 7. 保存3D点用于调试
@@ -1133,6 +1152,9 @@ void Cloud_selve::calibrateLaserPlane(const QString& cameraCalibFile,
 
     // 9. 保存结果
     cv::FileStorage fs_out(filename.toStdString(), cv::FileStorage::WRITE);
+    if (!fs_out.isOpened()) {
+        return fail(QStringLiteral("无法写入光平面标定文件 %1，请检查当前目录写权限").arg(filename));
+    }
     fs_out << "light_plane" << light_plane;
     fs_out << "fitting_rms" << rms_error;
     fs_out << "num_points" << (int)all_points.size();
@@ -1143,6 +1165,7 @@ void Cloud_selve::calibrateLaserPlane(const QString& cameraCalibFile,
     qDebug() << "激光平面参数 (a,b,c,d):"
              << light_plane[0] << ", " << light_plane[1] << ", "
              << light_plane[2] << ", " << light_plane[3];
+    return true;
 }
 
 

@@ -1100,15 +1100,23 @@ void OpenCVSet::on_pushButton_3_clicked()
 
     if (calibrator) {
         qDebug() << "开始激光平面标定...";
+        QString errorMessage;
+        bool ok = false;
         if(ui->comboBox->currentText()=="0")
         {
-            calibrator->calibrateLaserPlane("./camera_calib.yaml","./nolaser/0000.png","./laser/0000.png","./nolaser/0001.png","./laser/0001.png",11,8,20.0f,"light_plane.yaml");
+            ok = calibrator->calibrateLaserPlane("./camera_calib.yaml","./nolaser/0000.png","./laser/0000.png","./nolaser/0001.png","./laser/0001.png",11,8,20.0f,"light_plane.yaml",&errorMessage);
         }else
         {
-            calibrator->calibrateLaserPlane("./camera_calib1.yaml","./nolaser1/0000.png","./laser1/0000.png","./nolaser1/0001.png","./laser1/0001.png",11,8,20.0f,"light_plane1.yaml");
+            ok = calibrator->calibrateLaserPlane("./camera_calib1.yaml","./nolaser1/0000.png","./laser1/0000.png","./nolaser1/0001.png","./laser1/0001.png",11,8,20.0f,"light_plane1.yaml",&errorMessage);
         }
 
-        QMessageBox::information(this, "完成", "标定完成！");
+        if (ok) {
+            addlog("激光平面标定完成");
+            QMessageBox::information(this, "完成", "标定完成！");
+        } else {
+            addlog("激光平面标定失败：" + errorMessage);
+            QMessageBox::warning(this, "标定失败", errorMessage.isEmpty() ? "请查看日志中的标定错误信息" : errorMessage);
+        }
     } else {
         QMessageBox::warning(this, "错误", "标定器未初始化");
     }

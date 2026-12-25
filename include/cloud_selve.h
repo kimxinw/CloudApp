@@ -77,7 +77,7 @@ public:
      * @param filename (in) 输出文件名
      * @param 功能: 在当前工作目录生成激光平面标定文件 light_plane.yaml
     */
-    void calibrateLaserPlane(const QString& cameraCalibFile,
+    bool calibrateLaserPlane(const QString& cameraCalibFile,
                              const QString& calibImgPose1,
                              const QString& laserImgPose1,
                              const QString& calibImgPose2,
@@ -85,7 +85,8 @@ public:
                              int board_width,
                              int board_height,
                              float square_size_mm,
-                             QString filename);
+                             QString filename,
+                             QString* errorMessage = nullptr);
 
     /**
      * @brief 轨道运动标定（两点法）.
